@@ -3,7 +3,7 @@
  * `--models` also vector and hybrid search (downloads the default models).
  *
  *   bun scripts/okf-ranking-bench.ts <bundles-dir> [--as-of 2026-12-30] [--stock]
- *       [--models] [--replay FILE] [--rerank]
+ *       [--models] [--replay FILE] [--rerank] [--questions FILE]
  *
  * Query expansion is sampled, so compare versions with the same --replay file.
  * It records expansions and raw reranker scores on first use and replays them
@@ -22,7 +22,7 @@ type Question = { id: string; kind: string; question: string; query: string; fir
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { "as-of": { type: "string" }, stock: { type: "boolean" }, models: { type: "boolean" }, replay: { type: "string" }, rerank: { type: "boolean" } },
+  options: { "as-of": { type: "string" }, stock: { type: "boolean" }, models: { type: "boolean" }, replay: { type: "string" }, questions: { type: "string" }, rerank: { type: "boolean" } },
 });
 const root = positionals[0];
 if (!root) throw new Error("Usage: bun scripts/okf-ranking-bench.ts <bundles-dir> [--as-of DATE] [--stock] [--models]");
@@ -32,7 +32,7 @@ if (values["as-of"]) {
   Date.now = () => asOf;
 }
 
-const { queries } = JSON.parse(readFileSync(new URL("../test/fixtures/okf-ranking.json", import.meta.url), "utf8")) as { queries: Question[] };
+const { queries } = JSON.parse(readFileSync(values.questions ?? new URL("../test/fixtures/okf-ranking.json", import.meta.url), "utf8")) as { queries: Question[] };
 const dir = mkdtempSync(join(tmpdir(), "qmd-okf-bench-"));
 const store = await createStore({
   dbPath: join(dir, "index.sqlite"),
