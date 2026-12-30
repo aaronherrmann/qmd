@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { okfRankingFactor } from "../src/okf.js";
 import { createStore, type MetadataFilter, type QMDStore } from "../src/index.js";
 import { extractDocumentMetadata, METADATA_LIMITS } from "../src/metadata.js";
 import { extractDocumentTitle, extractIndexedTitle } from "../src/store.js";
@@ -25,7 +26,7 @@ describe("OKF metadata", () => {
       "x-acme-owner: finance",
     ].join("\n")).metadata).toEqual({
       type: "Metric", title: "Revenue", tags: ["sales", "finance"], status: "stable", stale_after: "2026-09-23",
-      "generated.by": "agent/1", "generated.at": "2026-06-01T00:00:00Z",
+      "generated.by": "agent/1", "generated.at": "2026-06-01T00:00:00Z", "verified.tier": "human-reviewed",
       "verified.by": ["human:a"], "verified.at": ["2026-06-02T00:00:00Z"],
       "sources.resource": ["https://example.com"], "x-acme-owner": "finance",
     });
@@ -38,12 +39,12 @@ describe("OKF metadata", () => {
   test("leaves out values metadata cannot hold without failing the document", () => {
     const extraction = okf("type: Metric\ntags: []\nowner: null\nexecutor: { resource: /x.md }\nmixed: [1, a]");
     expect(extraction.error).toBeUndefined();
-    expect(extraction.metadata).toEqual({ type: "Metric", status: "stable" });
+    expect(extraction.metadata).toEqual({ type: "Metric", status: "stable", "verified.tier": "unverified" });
   });
 
   test("qmd.metadata wins, and its errors still count", () => {
     expect(okf("type: Metric\nstatus: draft\nqmd: { metadata: { status: mine } }").metadata)
-      .toEqual({ type: "Metric", status: "mine" });
+      .toEqual({ type: "Metric", status: "mine", "verified.tier": "unverified" });
     expect(okf("type: Metric\nqmd: { metadata: { bad: null } }").error).toBeDefined();
   });
 
@@ -76,6 +77,42 @@ describe("OKF titles", () => {
     expect(extractDocumentTitle(doc("title: Readme"), "README.md", "okf")).toBe("Schema");
     expect(extractDocumentTitle(doc("type: [broken"), "orders.md", "okf")).toBe("Schema");
     expect(extractDocumentTitle(doc("type: T\ntitle: Orders"), "orders.md")).toBe("Schema");
+  });
+});
+
+describe("OKF trust", () => {
+  const tier = (yaml: string) => okf(`type: T\n${yaml}`).metadata["verified.tier"];
+  const NOW = Date.parse("2026-12-30T12:00:00Z");
+  const factor = (metadata: Record<string, unknown>, query = "margin", path = "kb/a.md") => okfRankingFactor(metadata, path, query, NOW);
+
+  test("derives the tier from verifications of the current text", () => {
+    const human = "{ by: 'human:a', at: '2026-06-02T00:00:00Z' }";
+    const machine = "{ by: 'process:b', at: '2026-06-05' }";
+    expect(tier(`verified: [${human}, ${machine}]`)).toBe("human-reviewed");
+    expect(tier(`verified: ${machine}`)).toBe("machine-confirmed");
+    expect(tier(`generated: { by: x/1, at: '2026-06-03' }\nverified: [${human}, ${machine}]`)).toBe("machine-confirmed");
+    expect(tier(`generated: { by: x/1, at: '2026-07-01' }\nverified: [${human}, ${machine}]`)).toBe("unverified");
+    expect(tier("verified: { by: 'team:a', at: '2026-06-02' }")).toBe("machine-confirmed");
+    expect(tier("tags: [a]")).toBe("unverified");
+  });
+
+  test("demotes retired, draft, stale and listing documents and favors reviewed ones", () => {
+    expect(factor({ status: "stable" })).toBe(1);
+    expect(factor({ status: "deprecated" })).toBeLessThan(factor({ status: "draft" }));
+    expect(factor({ status: "draft" })).toBeLessThan(1);
+    expect(factor({ "verified.tier": "human-reviewed" })).toBeGreaterThan(factor({ "verified.tier": "machine-confirmed" }));
+    expect(factor({}, "margin", "kb/index.md")).toBeLessThan(1);
+  });
+
+  test("treats stale_after as an instant, and an unreadable one as stale", () => {
+    expect(factor({ stale_after: "2026-12-31" })).toBe(1);
+    expect(factor({ stale_after: "2026-12-30T12:00:00Z" })).toBeLessThan(1);
+    expect(factor({ stale_after: "next year" })).toBeLessThan(1);
+    expect(factor({ stale_after: "" })).toBe(1);
+  });
+
+  test("does not demote deprecated documents when the query asks for them", () => {
+    expect(factor({ status: "deprecated" }, "Legacy margin")).toBe(1);
   });
 });
 
@@ -130,6 +167,20 @@ describe("OKF collections", () => {
     expect((await s.update()).updated).toBe(2);
     expect(await titles(s, onlyMetrics)).toEqual([]);
     expect(await titles(s)).toEqual(["Schema", "Schema"]);
+  });
+
+  test("ranks a current document above a deprecated one, only with the format", async () => {
+    await writeFile(join(dir, "docs", "revenue.md"), "---\ntype: Metric\ntitle: Orders orders\nstatus: deprecated\n---\n\nOrders orders orders.\n");
+    let s = await open({});
+    await s.update();
+    expect((await s.searchLex("orders"))[0]!.displayPath).toBe("docs/revenue.md");
+    s = await open({ format: "okf" });
+    await s.update();
+    const results = await s.searchLex("orders");
+    expect(results.map(r => r.displayPath)).toEqual(["docs/orders.md", "docs/revenue.md"]);
+    expect(results[0]!.score).toBeGreaterThan(results[1]!.score);
+    // The deprecated document is the better text match, so the cut must come after trust.
+    expect((await s.searchLex("orders", { limit: 1 }))[0]!.displayPath).toBe("docs/orders.md");
   });
 
   test("embeds the indexed title", async () => {

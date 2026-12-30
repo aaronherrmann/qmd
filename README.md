@@ -1149,9 +1149,23 @@ qmd search "revenue" -c analytics --filter '{"field":"type","operator":"eq","val
 
 - Scalar and flat-array fields keep their names (`type`, `tags`, `resource`, `stale_after`, and extension keys). Nested families are flattened to `generated.by`, `generated.at`, `verified.by`, `verified.at`, and `sources.resource`.
 - A concept without `status` is indexed as `status: stable`, the OKF default.
+- `verified.tier` is derived for every concept: `human-reviewed`, `machine-confirmed`, or `unverified`. Only verifications at or after `generated.at` count.
 - `qmd.metadata` wins when both define a key. OKF values that metadata cannot hold are left out, and the document stays searchable and filterable.
 - Files that are not concepts (`index.md`, `log.md`, Markdown without a `type`) are indexed without OKF metadata.
 - The document title is the frontmatter `title`, or the file name when a concept has none. Titles are part of each embedding, so run `qmd embed --force` after adding or removing `format` on a collection that already has embeddings.
+
+Every search also ranks OKF documents by trust. Relevance still decides; trust scales it:
+
+| Document | Effect on relevance |
+|----------|---------------------|
+| `status: deprecated` | × 0.75, unless the query asks for retired knowledge with a word such as "legacy" or "deprecated" |
+| `status: draft` | × 0.9 |
+| Past its `stale_after`, or `stale_after` is unreadable | × 0.9 |
+| `human-reviewed` | × 1.05 |
+| `machine-confirmed` | × 1.02 |
+| `index.md` and `log.md` | × 0.5 |
+
+Documents outside `format: okf` collections are not affected.
 
 ### Metadata Discovery
 

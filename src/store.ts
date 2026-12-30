@@ -82,7 +82,7 @@ import type {
   ContextMap,
 } from "./collections.js";
 import { extractOkfTitle, METADATA_EXTRACTION_VERSION, type DocumentMetadata } from "./metadata.js";
-import { parseCollectionFormat, type CollectionFormat } from "./okf.js";
+import { okfRankingFactor, parseCollectionFormat, type CollectionFormat } from "./okf.js";
 import { copyCommandProcessorSpec, snapshotProcessor, type DocumentProcessor } from "./processors.js";
 import { initializeProcessorSchema, requireProcessor, reindexProcessedFiles, removeProcessorState, renameProcessorState } from "./processor-store.js";
 import { compileMetadataFilter, type MetadataFilter } from "./metadata-filter.js";
@@ -5372,6 +5372,19 @@ function compareFilepaths(a: { filepath: string }, b: { filepath: string }): num
   return a.filepath < b.filepath ? -1 : a.filepath > b.filepath ? 1 : 0;
 }
 
+/**
+ * Candidates to fetch so that ranking adjustments can reorder across the
+ * requested cut. Indexes without a formatted document keep the exact limit.
+ */
+function rankingWindow(db: Database, limit: number): number {
+  return db.prepare(`SELECT 1 FROM document_formats LIMIT 1`).get() ? limit * 3 : limit;
+}
+
+/** Relevance multiplier for one search row; 1 unless its collection declares a format. */
+function rankingFactor(row: { format: string | null; metadata_json: string | null; display_path: string }, query: string, now: number): number {
+  return row.format === "okf" ? okfRankingFactor(parseMetadataJson(row.metadata_json), row.display_path, query, now) : 1;
+}
+
 export function searchFTS(db: Database, query: string, limit: number = 20, collectionName?: string | readonly string[], filter?: MetadataFilter): SearchResult[] {
   const names = scopedCollectionNames(collectionName);
 
@@ -5396,13 +5409,14 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   // list returns what a query per collection merged by score would (#775):
   // a large collection can no longer crowd the others out of a window.
   const scoped = Boolean(names || filter);
+  const window = rankingWindow(db, limit);
 
   let sql = `
     WITH fts_matches AS ${scoped ? "MATERIALIZED " : ""}(
       SELECT rowid, bm25(documents_fts, 1.5, 4.0, 1.0) as bm25_score
       FROM documents_fts
       WHERE documents_fts MATCH ?
-      ${scoped ? "" : `ORDER BY bm25_score ASC LIMIT ${limit}`}
+      ${scoped ? "" : `ORDER BY bm25_score ASC LIMIT ${window}`}
     )
     SELECT
       'qmd://' || d.collection || '/' || d.path as filepath,
@@ -5411,11 +5425,13 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
       ${cappedBodySql("content.doc")} as body,
       d.hash,
       fm.bm25_score,
-      dm.metadata_json
+      dm.metadata_json,
+      df.format
     FROM fts_matches fm
     JOIN documents d ON d.id = fm.rowid
     JOIN content ON content.hash = d.hash
     LEFT JOIN document_metadata dm ON dm.document_id = d.id
+    LEFT JOIN document_formats df ON df.document_id = d.id
     WHERE d.active = 1
   `;
 
@@ -5435,9 +5451,13 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   // bm25 lower is better; sort ascending. Ties go to the smaller filepath, so
   // the order the collections were named never decides which equal hit survives.
   sql += ` ORDER BY fm.bm25_score ASC, filepath ASC LIMIT ?`;
-  params.push(limit);
+  params.push(window);
 
-  const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; bm25_score: number; metadata_json: string | null }[];
+  const now = Date.now();
+  const rows = (db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; bm25_score: number; metadata_json: string | null; format: string | null }[])
+    .map(row => ({ ...row, bm25_score: row.bm25_score * rankingFactor(row, query, now) }))
+    .sort((a, b) => a.bm25_score - b.bm25_score || compareFilepaths(a, b))
+    .slice(0, limit);
   return rows.map(row => {
     const collectionName = row.filepath.split('//')[1]?.split('/')[0] || "";
     // Convert bm25 (negative, lower is better) into a stable [0..1) score where higher is better.
@@ -5489,6 +5509,8 @@ interface VecDocumentMatch {
   display_path: string;
   title: string;
   metadata_json: string | null;
+  /** Format of the collection the document was indexed from. */
+  format: string | null;
   distance: number;
 }
 
@@ -5593,7 +5615,8 @@ function vecDocumentResolver(db: Database, filter?: MetadataFilter): (matches: r
       'qmd://' || d.collection || '/' || d.path as filepath,
       d.collection || '/' || d.path as display_path,
       d.title,
-      dm.metadata_json
+      dm.metadata_json,
+      df.format
     FROM json_each(?) j
     JOIN ${VEC_ROWS_TABLE} vr ON vr.id = j.value
     JOIN ${VEC_COLLECTION_IDS_TABLE} ci ON ci.id = vr.collection_id
@@ -5601,6 +5624,7 @@ function vecDocumentResolver(db: Database, filter?: MetadataFilter): (matches: r
     JOIN documents d ON d.hash = vr.hash AND d.collection = ci.name
     JOIN content ON content.hash = d.hash
     LEFT JOIN document_metadata dm ON dm.document_id = d.id
+    LEFT JOIN document_formats df ON df.document_id = d.id
     WHERE d.active = 1${current ? ` AND ${current.sql}` : ""}
   `));
   return (matches) => {
@@ -5684,12 +5708,12 @@ export async function searchVec(db: Database, query: string, model: string, limi
   return db.transaction(() => {
     if (!hasVectorIndex(db)) return [];
     assertRemoteEmbeddingBoundary(db, model, collectionName, filter);
-    return searchVecSnapshot(db, embedding, limit, collectionName, filter);
+    return searchVecSnapshot(db, embedding, query, limit, collectionName, filter);
   })();
 }
 
 /** Synchronous reads only; called inside the post-embedding read transaction. */
-function searchVecSnapshot(db: Database, embedding: number[], limit: number, collectionName?: string | readonly string[], filter?: MetadataFilter): SearchResult[] {
+function searchVecSnapshot(db: Database, embedding: number[], query: string, limit: number, collectionName?: string | readonly string[], filter?: MetadataFilter): SearchResult[] {
   const names = scopedCollectionNames(collectionName);
   let collectionIds: number[] | undefined;
   if (names) {
@@ -5718,11 +5742,18 @@ function searchVecSnapshot(db: Database, embedding: number[], limit: number, col
   // put its whole text on the heap for each result.
   const bodyOf = db.prepare(`SELECT ${cappedBodySql("doc")} AS doc FROM content WHERE hash = ?`);
 
+  const window = rankingWindow(db, limit);
+  const now = Date.now();
   // Each target yields its own nearest `limit` documents (or all it holds), so
-  // merging them by distance gives the scope's exact nearest `limit`. Ties go
+  // merging them by distance gives the scope's exact nearest `limit`. OKF
+  // trust then scales similarity within a wider window. Ties go
   // to the smaller filepath, as in searchFTS.
   return scanTargets
-    .flatMap(target => nearestVecDocuments(scan, resolve, queryVec, limit, target))
+    .flatMap(target => nearestVecDocuments(scan, resolve, queryVec, window, target))
+    .map(row => {
+      const factor = rankingFactor(row, query, now);
+      return factor === 1 ? row : { ...row, distance: 1 - (1 - row.distance) * factor };
+    })
     .sort((a, b) => a.distance - b.distance || compareFilepaths(a, b))
     .slice(0, limit)
     .flatMap((row): SearchResult[] => {

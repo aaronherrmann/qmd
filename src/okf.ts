@@ -73,6 +73,7 @@ export function okfMetadataEntries(frontmatter: Record<string, unknown>, path: s
   const events = (Array.isArray(verified) ? verified : [verified])
     .filter(isMapping)
     .filter(event => typeof event["by"] === "string" && typeof event["at"] === "string");
+  entries.push(["verified.tier", trustTier(events, generated)]);
   entries.push(["verified.by", events.map(event => event["by"])], ["verified.at", events.map(event => event["at"])]);
 
   const sources = frontmatter["sources"];
@@ -98,4 +99,58 @@ export function okfTitle(frontmatter: Record<string, unknown>, path: string): st
   const title = frontmatter["title"];
   if (typeof title === "string" && title.trim()) return title.replace(/\s+/g, " ").trim();
   return concept ? filenameOf(path).replace(/\.md$/, "") : null;
+}
+
+// =============================================================================
+// Trust
+// =============================================================================
+
+/** How far a concept's current text has been confirmed (§5.3), lowest first. */
+export type OkfTrustTier = "unverified" | "machine-confirmed" | "human-reviewed";
+
+/** RFC 3339 instant, or a date meaning the start of that day in UTC (§5). NaN otherwise. */
+function parseOkfTime(value: unknown): number {
+  if (typeof value !== "string") return NaN;
+  return /^\d{4}-\d{2}-\d{2}([Tt ]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2}))?$/.test(value) ? Date.parse(value) : NaN;
+}
+
+/** Only events at or after the last content change count: nobody confirmed the text written since. */
+function trustTier(events: Record<string, unknown>[], generated: unknown): OkfTrustTier {
+  const generatedAt = isMapping(generated) ? parseOkfTime(generated["at"]) : -Infinity;
+  const current = events.filter(event => parseOkfTime(event["at"]) >= generatedAt);
+  if (current.some(event => String(event["by"]).startsWith("human:"))) return "human-reviewed";
+  return current.length > 0 ? "machine-confirmed" : "unverified";
+}
+
+/**
+ * Relevance multipliers. Demotions are large enough to lose to a comparable
+ * current document but not to an unrelated one, and boosts only settle
+ * near-ties. Tuned on test/fixtures/okf-ranking.json.
+ */
+const TRUST_FACTORS = {
+  deprecated: 0.75,
+  draft: 0.9,
+  stale: 0.9,
+  listing: 0.5,
+  "human-reviewed": 1.05,
+  "machine-confirmed": 1.02,
+} as const;
+
+/** Words that ask for retired knowledge, where demoting it would hide the answer. */
+const RETIRED_QUERY = /\b(deprecated|legacy|obsolete|outdated|retired|superseded)\b/i;
+
+/** Multiplier for the relevance of a document indexed as OKF, from its indexed metadata. */
+export function okfRankingFactor(metadata: Readonly<Record<string, unknown>>, path: string, query: string, now: number): number {
+  // Listings and logs mention every concept near them without being the answer.
+  if (RESERVED_FILENAMES.has(filenameOf(path))) return TRUST_FACTORS.listing;
+
+  let factor = 1;
+  const status = metadata["status"];
+  if (status === "draft" || (status === "deprecated" && !RETIRED_QUERY.test(query))) factor *= TRUST_FACTORS[status];
+  // A date that cannot be read must not count as fresh (§5.5).
+  const staleAfter = metadata["stale_after"];
+  if (staleAfter !== undefined && staleAfter !== "" && !(now < parseOkfTime(staleAfter))) factor *= TRUST_FACTORS.stale;
+  const tier = metadata["verified.tier"];
+  if (tier === "human-reviewed" || tier === "machine-confirmed") factor *= TRUST_FACTORS[tier];
+  return factor;
 }
