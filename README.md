@@ -906,13 +906,14 @@ collections:
 | `collections.<name>.path` | per-collection | Absolute directory to index. |
 | `collections.<name>.pattern` | per-collection | Glob mask. Set via `qmd collection add --mask`. Default `**/*.md`. Comma-separated lists and brace groups (`{a,b}`) are a union of patterns. |
 | `collections.<name>.ignore` | per-collection | Glob patterns excluded from indexing — useful to stop nested collections double-indexing. **YAML-only — no CLI command sets this.** Additive with QMD's built-in exclusions (`node_modules`, `.git`, `.cache`, `vendor`, `dist`, `build`), which you cannot un-ignore. |
+| `collections.<name>.format` | per-collection | Document format whose frontmatter is indexed as metadata. The only value is `okf`; see [Open Knowledge Format](#open-knowledge-format). **YAML-only.** |
 | `collections.<name>.update` | per-collection | Bash command run before `qmd update` re-indexes this collection. Set via `qmd collection update-cmd`. |
 | `collections.<name>.includeByDefault` | per-collection | Whether unscoped queries search it. Toggle with `qmd collection include`/`exclude`. Default `true`. |
 | `collections.<name>.context` | per-collection | Path-prefix → description map; the most specific (longest) matching prefix wins. Set via `qmd context add`. |
 
 > **Note:** Editing `index.yml` changes which directories and models QMD *uses*,
 > but does not re-index on its own. Run `qmd update` after changing `path`,
-> `pattern`, or `ignore`, and `qmd embed` after changing `models.embed`.
+> `pattern`, `ignore`, or `format`, and `qmd embed` after changing `models.embed`.
 
 #### Automatic update commands
 
@@ -1128,6 +1129,29 @@ Guarantees and limits:
 - Filtered search only considers documents whose metadata has been extracted (run `qmd update` after upgrading; `qmd status` shows the pending count).
 
 JSON output (`--format json`), the SDK, MCP structured results, and the HTTP endpoints include each result's indexed metadata.
+
+### Open Knowledge Format
+
+[OKF](https://github.com/open-knowledge-format/open-knowledge-format) bundles keep their fields at the top level of the frontmatter instead of under `qmd.metadata`. Declare the format on a collection to index them:
+
+```yaml
+collections:
+  analytics:
+    path: ~/bundles/analytics
+    format: okf
+```
+
+Run `qmd update`, then filter as usual:
+
+```sh
+qmd search "revenue" -c analytics --filter '{"field":"type","operator":"eq","value":"Metric"}'
+```
+
+- Scalar and flat-array fields keep their names (`type`, `tags`, `resource`, `stale_after`, and extension keys). Nested families are flattened to `generated.by`, `generated.at`, `verified.by`, `verified.at`, and `sources.resource`.
+- A concept without `status` is indexed as `status: stable`, the OKF default.
+- `qmd.metadata` wins when both define a key. OKF values that metadata cannot hold are left out, and the document stays searchable and filterable.
+- Files that are not concepts (`index.md`, `log.md`, Markdown without a `type`) are indexed without OKF metadata.
+- The document title is the frontmatter `title`, or the file name when a concept has none. Titles are part of each embedding, so run `qmd embed --force` after adding or removing `format` on a collection that already has embeddings.
 
 ### Metadata Discovery
 

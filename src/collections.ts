@@ -35,6 +35,7 @@ import YAML from "yaml";
 import type { RemoteEmbedOptions } from "./remote-embed.js";
 import type { JevRerankOptions } from "./jev.js";
 import type { CommandProcessorSpec } from "./processors.js";
+import type { CollectionFormat } from "./okf.js";
 
 // ============================================================================
 // Types
@@ -56,6 +57,7 @@ export interface Collection {
   ignore?: string[];         // Glob patterns to exclude (e.g., ["Sessions/**"])
   context?: ContextMap;      // Optional context definitions
   processor?: CommandProcessorSpec; // Optional file-to-Markdown command (CLI trust required)
+  format?: CollectionFormat; // Optional document format whose frontmatter is indexed as metadata
   update?: string;           // Optional bash command to run during qmd update
   includeByDefault?: boolean; // Include in queries by default (default: true)
 }

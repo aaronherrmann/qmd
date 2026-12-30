@@ -50,7 +50,9 @@ import {
   insertEmbedding,
   getStatus,
   hashContentSync,
-  extractTitle,
+  extractDocumentTitle,
+  getStoreCollection,
+  extractIndexedTitle,
   formatDocForEmbedding,
   getEmbeddingFingerprint,
   chunkDocumentByTokens,
@@ -2209,6 +2211,7 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
     return;
   }
 
+  const format = getStoreCollection(db, collectionName)?.format;
   console.log(`Collection: ${resolvedPwd} (${globPattern})`);
 
   progress.indeterminate();
@@ -2287,7 +2290,7 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
     // Synchronous on purpose: this scan holds its write batch transaction, so
     // awaiting anything here would let another writer's statements run inside it.
     const hash = hashContentSync(content);
-    const title = extractTitle(content, relativeFile);
+    const title = extractDocumentTitle(content, relativeFile, format);
 
     // Check if document exists (also migrates legacy lowercase paths)
     const existing = findOrMigrateLegacyDocument(db, collectionName, path, livePaths);
@@ -2326,7 +2329,7 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
 
     // Unchanged content still backfills missing or stale extraction state.
     const extraction = syncDocumentMetadata(db, documentId, content, path,
-      contentChanged ? undefined : { onlyIfStale: true });
+      { onlyIfStale: !contentChanged, format });
     if (extraction?.error) metadataErrors++;
 
     processed++;
@@ -4390,7 +4393,7 @@ export async function checkEmbeddingVectorSamples(db: Database, model: string, f
         continue;
       }
 
-      const title = extractTitle(sample.body, sample.path);
+      const title = extractIndexedTitle(db, sample.hash, sample.body, sample.path);
       const result = await session.embed(formatDocForEmbedding(chunk.text, title, model), { model });
       if (!result) {
         mismatches.push(`${shortHashSeq(hashSeq)}: embedding failed`);
@@ -4997,6 +5000,9 @@ if (isMain) {
           console.log(`  Path:     ${col.path}`);
           console.log(`  Pattern:  ${col.pattern}`);
           console.log(`  Include:  ${col.includeByDefault !== false ? 'yes (default)' : 'no'}`);
+          if (col.format) {
+            console.log(`  Format:   ${col.format}`);
+          }
           if (col.update) {
             console.log(`  Update:   ${col.update}`);
           }

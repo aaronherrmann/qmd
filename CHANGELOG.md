@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Collections can declare `format: okf` to index Open Knowledge Format bundles. Top-level OKF fields such as `type`, `tags`, `status` and `verified` become filterable metadata without a `qmd.metadata` block, and documents take their title from the frontmatter instead of the first heading. Collections without `format` are unchanged.
+
 ### Fixed
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).

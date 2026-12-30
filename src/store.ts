@@ -81,7 +81,8 @@ import type {
   CollectionConfig,
   ContextMap,
 } from "./collections.js";
-import { METADATA_EXTRACTION_VERSION, type DocumentMetadata } from "./metadata.js";
+import { extractOkfTitle, METADATA_EXTRACTION_VERSION, type DocumentMetadata } from "./metadata.js";
+import { parseCollectionFormat, type CollectionFormat } from "./okf.js";
 import { copyCommandProcessorSpec, snapshotProcessor, type DocumentProcessor } from "./processors.js";
 import { initializeProcessorSchema, requireProcessor, reindexProcessedFiles, removeProcessorState, renameProcessorState } from "./processor-store.js";
 import { compileMetadataFilter, type MetadataFilter } from "./metadata-filter.js";
@@ -1456,6 +1457,8 @@ function initializeDatabase(db: Database): void {
     )
   `);
 
+  initializeCollectionFormats(db);
+
   // Store config — key-value metadata (e.g. config_hash for sync optimization)
   db.exec(`
     CREATE TABLE IF NOT EXISTS store_config (
@@ -1508,8 +1511,10 @@ type StoreCollectionRow = {
 
 function rowToNamedCollection(row: StoreCollectionRow, db: Database): NamedCollection {
   const spec = db.prepare("SELECT spec FROM processor_specs WHERE collection = ?").get(row.name) as { spec: string } | undefined;
+  const format = getCollectionFormat(db, row.name);
   return {
     name: row.name,
+    ...(format ? { format } : {}),
     ...(spec ? { processor: copyCommandProcessorSpec(JSON.parse(spec.spec)) } : {}),
     path: row.path,
     pattern: row.pattern,
@@ -1518,6 +1523,31 @@ function rowToNamedCollection(row: StoreCollectionRow, db: Database): NamedColle
     ...(row.update_command ? { update: row.update_command } : {}),
     ...(row.context ? { context: JSON.parse(row.context) as ContextMap } : {}),
   };
+}
+
+/**
+ * Document format per collection, kept beside store_collections so existing
+ * indexes need no column migration.
+ */
+function initializeCollectionFormats(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS collection_formats (
+      collection TEXT PRIMARY KEY,
+      format TEXT NOT NULL
+    )
+  `);
+}
+
+function getCollectionFormat(db: Database, name: string): CollectionFormat | undefined {
+  const row = db.prepare("SELECT format FROM collection_formats WHERE collection = ?").get(name) as { format: string } | null | undefined;
+  return parseCollectionFormat(row?.format, name);
+}
+
+function setCollectionFormat(db: Database, name: string, format: CollectionFormat | undefined): void {
+  if (format) {
+    db.prepare(`INSERT INTO collection_formats(collection, format) VALUES (?, ?)
+      ON CONFLICT(collection) DO UPDATE SET format = excluded.format`).run(name, format);
+  } else db.prepare("DELETE FROM collection_formats WHERE collection = ?").run(name);
 }
 
 export function getStoreCollections(db: Database): NamedCollection[] {
@@ -1560,6 +1590,7 @@ export function getStoreContexts(db: Database): Array<{ collection: string; path
 
 export function upsertStoreCollection(db: Database, name: string, collection: Omit<Collection, 'pattern'> & { pattern?: string }): void {
   const spec = collection.processor === undefined ? undefined : copyCommandProcessorSpec(collection.processor);
+  setCollectionFormat(db, name, parseCollectionFormat(collection.format, name));
   if (spec) {
     db.prepare(`INSERT INTO processor_specs(collection, spec) VALUES (?, ?)
       ON CONFLICT(collection) DO UPDATE SET spec = excluded.spec`).run(name, JSON.stringify(spec));
@@ -1587,6 +1618,7 @@ export function upsertStoreCollection(db: Database, name: string, collection: Om
 
 export function deleteStoreCollection(db: Database, name: string): boolean {
   const result = db.prepare(`DELETE FROM store_collections WHERE name = ?`).run(name);
+  setCollectionFormat(db, name, undefined);
   return result.changes > 0;
 }
 
@@ -1598,6 +1630,8 @@ export function renameStoreCollection(db: Database, oldName: string, newName: st
   }
 
   const result = db.prepare(`UPDATE store_collections SET name = ? WHERE name = ?`).run(newName, oldName);
+  setCollectionFormat(db, newName, getCollectionFormat(db, oldName));
+  setCollectionFormat(db, oldName, undefined);
   return result.changes > 0;
 }
 
@@ -1665,6 +1699,7 @@ export function invalidateConfigHash(db: Database): void {
 export function syncConfigToDb(db: Database, config: CollectionConfig): void {
   // Config sync is also used on externally seeded databases before Store opens.
   initializeProcessorSchema(db);
+  initializeCollectionFormats(db);
   const configJson = JSON.stringify(config);
   const hash = createHash('sha256').update(configJson).digest('hex');
 
@@ -1696,7 +1731,7 @@ export function syncConfigToDb(db: Database, config: CollectionConfig): void {
     const dbCollections = db.prepare(`SELECT name FROM store_collections`).all() as { name: string }[];
     for (const row of dbCollections) {
       if (!configNames.has(row.name)) {
-        db.prepare(`DELETE FROM store_collections WHERE name = ?`).run(row.name);
+        deleteStoreCollection(db, row.name);
       }
     }
 
@@ -1884,11 +1919,11 @@ type FileSyncStateRow = {
   size: number;
   content_hash: string;
   document_id: number;
-  /** 1 when the document has a metadata extraction at the current version. */
+  /** 1 when the document has a metadata extraction at the current version and collection format. */
   metadata_current: number;
 };
 
-function getFileSyncStateMap(db: Database, collectionName: string): Map<string, FileSyncStateRow> {
+function getFileSyncStateMap(db: Database, collectionName: string, format?: CollectionFormat): Map<string, FileSyncStateRow> {
   try {
     // A row is trusted only while its document is still the active row for
     // this collection, path and content. Removing a collection, or renaming it
@@ -1896,10 +1931,11 @@ function getFileSyncStateMap(db: Database, collectionName: string): Map<string, 
     // active document as unchanged. A distrusted row is rewritten on reindex.
     const stmt = db.prepare(`
       SELECT s.relative_path, s.mtime_ms, s.size, s.content_hash, s.document_id,
-        COALESCE(dm.extraction_version = ?, 0) AS metadata_current
+        COALESCE(dm.extraction_version = ? AND df.format IS ?, 0) AS metadata_current
       FROM file_sync_state s
       JOIN documents d ON d.id = s.document_id
       LEFT JOIN document_metadata dm ON dm.document_id = s.document_id
+      LEFT JOIN document_formats df ON df.document_id = s.document_id
       WHERE s.collection = ?
         AND d.active = 1
         AND d.collection = s.collection
@@ -1908,7 +1944,7 @@ function getFileSyncStateMap(db: Database, collectionName: string): Map<string, 
     `);
     const map = new Map<string, FileSyncStateRow>();
     // Large-result query: use iterate() to stream rows instead of .all() materializing at once
-    for (const r of stmt.iterate(METADATA_EXTRACTION_VERSION, collectionName) as IterableIterator<FileSyncStateRow>) {
+    for (const r of stmt.iterate(METADATA_EXTRACTION_VERSION, format ?? null, collectionName) as IterableIterator<FileSyncStateRow>) {
       map.set(r.relative_path, r);
     }
     return map;
@@ -2201,6 +2237,7 @@ async function reindexCollectionIn(
   }
 ): Promise<ReindexResult> {
   const db = store.db;
+  const format = getStoreCollection(db, collectionName)?.format;
   const now = new Date().toISOString();
   const excludeDirs = ["node_modules", ".git", ".cache", "vendor", "dist", "build"];
 
@@ -2247,7 +2284,7 @@ async function reindexCollectionIn(
     // processor's own call chain carries the context; independent callers queue.
     const processor = options.processor;
     return await processorCallContext.run(db, () =>
-      reindexProcessedFiles(db, batch, collectionPath, collectionName, files.map(normalizePathSeparators), processor, options)
+      reindexProcessedFiles(db, batch, collectionPath, collectionName, files.map(normalizePathSeparators), processor, { ...options, format })
     );
   }
 
@@ -2258,7 +2295,7 @@ async function reindexCollectionIn(
   const livePaths = new Set(files.map(f => normalizePathSeparators(f)));
 
   // Load file_sync_state for this collection (mtime+size fast-path)
-  const syncStateMap = getFileSyncStateMap(db, collectionName);
+  const syncStateMap = getFileSyncStateMap(db, collectionName, format);
 
   for (const relativeFile of files) {
     batch.next();
@@ -2307,7 +2344,7 @@ async function reindexCollectionIn(
     const cached = syncStateMap.get(path);
     // Missing or stale metadata (an index from before the metadata schema, or
     // an extraction-version bump) needs the content, so such a file is read and
-    // re-extracted through the hash-match branch below.
+    // re-extracted below, along with one whose collection changed format.
     if (cached && cached.mtime_ms === Math.floor(mtimeMs) && cached.size === size && cached.metadata_current) {
       unchanged++;
       processed++;
@@ -2343,24 +2380,17 @@ async function reindexCollectionIn(
     const hash = hashContentSync(content);
 
     // Hash matches cached sync state but mtime differed (clock skew, backup restore) — only update mtime cache
-    if (cached && cached.content_hash === hash) {
+    // Stale metadata continues to the full path, which also refreshes the title.
+    if (cached && cached.content_hash === hash && cached.metadata_current) {
       // Update sync state mtime/size only
       upsertFileSyncState(db, collectionName, path, syncMtimeMs, size, hash, cached.document_id);
       unchanged++;
       processed++;
-      // Keep content in memory for metadata sync if needed? For speed, skip metadata sync on hash-match fast-path.
-      // Existing behavior for hash-same was to still do metadata backfill; we preserve it by loading documentId from cache.
-      // However we already have content here, so do metadata backfill for hash-match case.
-      const existingForMeta = findOrMigrateLegacyDocument(db, collectionName, path, livePaths);
-      if (existingForMeta) {
-        const extraction = syncDocumentMetadata(db, existingForMeta.id, content, path, { onlyIfStale: true });
-        if (extraction?.error) metadataErrors++;
-      }
       options?.onProgress?.({ file: relativeFile, current: processed, total });
       continue;
     }
 
-    const title = extractTitle(content, relativeFile);
+    const title = extractDocumentTitle(content, relativeFile, format);
     const existing = findOrMigrateLegacyDocument(db, collectionName, path, livePaths);
 
     let documentId: number;
@@ -2394,7 +2424,7 @@ async function reindexCollectionIn(
 
     // Metadata extraction
     const extraction = syncDocumentMetadata(db, documentId, content, path,
-      contentChanged ? undefined : { onlyIfStale: true });
+      { onlyIfStale: !contentChanged, format });
     if (extraction?.error) metadataErrors++;
 
     processed++;
@@ -2923,7 +2953,7 @@ async function embedWithIndexLockHeld(
       for (const doc of batchDocs) {
         if (!doc.body.trim()) continue;
 
-        const title = extractTitle(doc.body, doc.path);
+        const title = extractIndexedTitle(db, doc.hash, doc.body, doc.path);
         const chunks = await chunkDocumentByTokensWithLlm(
           llm,
           doc.body,
@@ -3524,7 +3554,7 @@ export async function maybeAdoptLegacyEmbeddingFingerprint(store: Store, model: 
   }
 
   const expectedHashSeq = `${sample.hash}_${sample.seq}`;
-  const title = extractTitle(sample.body, sample.path);
+  const title = extractIndexedTitle(db, sample.hash, sample.body, sample.path);
   const llm = getLlm(store);
 
   return await withLLMSessionForLlm(llm, async (session) => {
@@ -4008,6 +4038,26 @@ export function extractTitle(content: string, filename: string): string {
     if (title) return title;
   }
   return filename.replace(/\.[^.]+$/, "").split("/").pop() || filename;
+}
+
+/** Title of a document in a collection with the given format. */
+export function extractDocumentTitle(content: string, filename: string, format?: CollectionFormat): string {
+  return (format === "okf" ? extractOkfTitle(content, filename) : null) ?? extractTitle(content, filename);
+}
+
+/**
+ * Title to embed for stored content. Vectors are keyed by content hash, not by
+ * collection, so the format is the one an active document with this hash was
+ * indexed with.
+ */
+export function extractIndexedTitle(db: Database, hash: string, content: string, filename: string): string {
+  const row = db.prepare(`
+    SELECT df.format FROM documents d
+    JOIN document_formats df ON df.document_id = d.id
+    WHERE d.hash = ? AND d.active = 1
+    LIMIT 1
+  `).get(hash) as { format: string } | null | undefined;
+  return extractDocumentTitle(content, filename, parseCollectionFormat(row?.format, filename));
 }
 
 // =============================================================================
