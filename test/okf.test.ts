@@ -183,6 +183,20 @@ describe("OKF collections", () => {
     expect((await s.searchLex("orders", { limit: 1 }))[0]!.displayPath).toBe("docs/orders.md");
   });
 
+  test("keeps the trust order when the reranker prefers a deprecated document", async () => {
+    await writeFile(join(dir, "docs", "revenue.md"), "---\ntype: Metric\ntitle: Net revenue\nstatus: deprecated\n---\n\nOrders total.\n");
+    const s = await open({ format: "okf" });
+    await s.update();
+    s.internal.rerank = (_query, documents) =>
+      Promise.resolve(documents.map(d => ({ file: d.file, score: d.file.endsWith("revenue.md") ? 1 : 0.95 })));
+    s.internal.expandQuery = () => Promise.resolve([]);
+    const hybrid = await s.search({ query: "orders", explain: true });
+    expect(hybrid.map(r => r.displayPath)).toEqual(["docs/orders.md", "docs/revenue.md"]);
+    expect(hybrid[1]!.explain!.rerankScore).toBeCloseTo(0.75);
+    const structured = await s.search({ queries: [{ type: "lex", query: "orders" }], explain: true });
+    expect(structured[1]!.explain!.rerankScore).toBeCloseTo(0.75);
+  });
+
   test("embeds the indexed title", async () => {
     const s = await open({ format: "okf" });
     await s.update();

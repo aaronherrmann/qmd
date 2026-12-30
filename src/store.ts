@@ -5385,6 +5385,25 @@ function rankingFactor(row: { format: string | null; metadata_json: string | nul
   return row.format === "okf" ? okfRankingFactor(parseMetadataJson(row.metadata_json), row.display_path, query, now) : 1;
 }
 
+/**
+ * Apply the same multipliers to reranker scores. Retrieval ranks already carry
+ * them, but the reranker reads only text, so blending its raw score would
+ * lift a deprecated document back above its replacement.
+ */
+function scaleRerankScores(db: Database, reranked: { file: string; score: number }[], query: string): { file: string; score: number }[] {
+  const rows = db.prepare(`
+    SELECT 'qmd://' || d.collection || '/' || d.path AS filepath, d.path AS display_path, df.format, dm.metadata_json
+    FROM document_formats df
+    JOIN documents d ON d.id = df.document_id
+    LEFT JOIN document_metadata dm ON dm.document_id = d.id
+    WHERE d.active = 1 AND 'qmd://' || d.collection || '/' || d.path IN (SELECT value FROM json_each(?))
+  `).all(JSON.stringify(reranked.map(r => r.file))) as { filepath: string; display_path: string; format: string; metadata_json: string | null }[];
+  if (rows.length === 0) return reranked;
+  const now = Date.now();
+  const factors = new Map(rows.map(row => [row.filepath, rankingFactor(row, query, now)]));
+  return reranked.map(r => ({ ...r, score: r.score * (factors.get(r.file) ?? 1) }));
+}
+
 export function searchFTS(db: Database, query: string, limit: number = 20, collectionName?: string | readonly string[], filter?: MetadataFilter): SearchResult[] {
   const names = scopedCollectionNames(collectionName);
 
@@ -7281,7 +7300,7 @@ export async function hybridQuery(
 
   hooks?.onRerankStart?.(chunksToRerank.length);
   const rerankStart = Date.now();
-  const reranked = await store.rerank(query, chunksToRerank, undefined, intent, signal);
+  const reranked = scaleRerankScores(store.db, await store.rerank(query, chunksToRerank, undefined, intent, signal), query);
   signal?.throwIfAborted();
   hooks?.onRerankDone?.(Date.now() - rerankStart);
 
@@ -7692,7 +7711,7 @@ export async function structuredSearch(
 
   hooks?.onRerankStart?.(chunksToRerank.length);
   const rerankStart2 = Date.now();
-  const reranked = await store.rerank(primaryQuery, chunksToRerank, undefined, intent, signal);
+  const reranked = scaleRerankScores(store.db, await store.rerank(primaryQuery, chunksToRerank, undefined, intent, signal), primaryQuery);
   signal?.throwIfAborted();
   hooks?.onRerankDone?.(Date.now() - rerankStart2);
 

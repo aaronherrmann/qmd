@@ -1154,7 +1154,7 @@ qmd search "revenue" -c analytics --filter '{"field":"type","operator":"eq","val
 - Files that are not concepts (`index.md`, `log.md`, Markdown without a `type`) are indexed without OKF metadata.
 - The document title is the frontmatter `title`, or the file name when a concept has none. Titles are part of each embedding, so run `qmd embed --force` after adding or removing `format` on a collection that already has embeddings.
 
-Every search also ranks OKF documents by trust. Relevance still decides; trust scales it:
+Every search also ranks OKF documents by trust. Relevance still decides; trust scales it, including the reranker's scores:
 
 | Document | Effect on relevance |
 |----------|---------------------|
