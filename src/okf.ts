@@ -94,6 +94,18 @@ export function okfMetadataEntries(frontmatter: Record<string, unknown>, path: s
  * notes carry a `type` without a `title`, and their first heading names them
  * better than a file name such as an export ID.
  */
+/**
+ * Title QMD indexes and embeds for an OKF concept: its title followed by its
+ * `description`, so a summary written for retrieval gets the title's keyword
+ * weight and reaches every embedded chunk. The displayed title is unchanged.
+ */
+export function okfIndexTitle(frontmatter: Record<string, unknown>, path: string, title: string): string {
+  if (!isOkfConcept(frontmatter, path)) return title;
+  const description = frontmatter["description"];
+  if (typeof description !== "string" || !description.trim()) return title;
+  return `${title}: ${description.replace(/\s+/g, " ").trim()}`;
+}
+
 export function okfTitle(frontmatter: Record<string, unknown>, path: string): string | null {
   if (!isOkfConcept(frontmatter, path) && filenameOf(path) !== "index.md") return null;
   const title = frontmatter["title"];

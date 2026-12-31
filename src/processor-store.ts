@@ -7,7 +7,7 @@ import { METADATA_EXTRACTION_VERSION } from "./metadata.js";
 import type { CollectionFormat } from "./okf.js";
 import {
   insertContent, insertDocument, updateDocument, updateDocumentTitle, deactivateDocument,
-  extractDocumentTitle, scanWriteBatch, cleanupOrphanedContent,
+  extractDocumentTitle, scanWriteBatch, cleanupOrphanedContent, rebuildDocumentFTS,
   type ReindexResult, type ReindexProgress,
 } from "./store.js";
 import {
@@ -280,6 +280,8 @@ function publishSource(db: Database, collection: string, source: string, verdict
       }
       const extraction = syncDocumentMetadata(db, id, doc.markdown, path, { format });
       if (extraction?.error) counts.metadataErrors++;
+      // The FTS title of an OKF document depends on its format row, written just above.
+      if (format === "okf" || existing) rebuildDocumentFTS(db, id);
       db.prepare(`INSERT INTO processor_outputs(collection, source, path, hash) VALUES (?, ?, ?, ?)
         ON CONFLICT(collection, path) DO UPDATE SET hash = excluded.hash, current = 1`).run(collection, source, path, hash);
     }

@@ -21,7 +21,7 @@
  */
 
 import YAML from "yaml";
-import { okfMetadataEntries, okfTitle, type CollectionFormat } from "./okf.js";
+import { okfMetadataEntries, okfIndexTitle, okfTitle, type CollectionFormat } from "./okf.js";
 
 // =============================================================================
 // Public types
@@ -154,6 +154,12 @@ export function readFrontmatter(content: string): Record<string, unknown> | null
   } catch {
     return null;
   }
+}
+
+/** Title to index and embed for an OKF file: its title plus any `description`. */
+export function extractOkfIndexTitle(content: string, path: string, title: string): string {
+  const frontmatter = readFrontmatter(content);
+  return frontmatter ? okfIndexTitle(frontmatter, path, title) : title;
 }
 
 /** Title from an OKF file's frontmatter, or null when the ordinary title rules apply. */

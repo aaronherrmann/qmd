@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { okfRankingFactor } from "../src/okf.js";
 import { createStore, type MetadataFilter, type QMDStore } from "../src/index.js";
 import { extractDocumentMetadata, METADATA_LIMITS } from "../src/metadata.js";
-import { extractDocumentTitle, extractIndexedTitle } from "../src/store.js";
+import { extractDocumentTitle, extractIndexedTitle, indexedTitleFor } from "../src/store.js";
 import type { Collection } from "../src/collections.js";
 
 const okf = (yaml: string, path = "metrics/revenue.md") =>
@@ -207,6 +207,37 @@ describe("OKF collections", () => {
       .get() as { hash: string; doc: string };
     expect(extractIndexedTitle(db, row.hash, row.doc, "revenue.md")).toBe("Net revenue");
     expect(extractIndexedTitle(db, "other", row.doc, "revenue.md")).toBe("Schema");
+  });
+
+  test("indexes and embeds the description with the title, but shows only the title", async () => {
+    await writeFile(join(dir, "docs", "revenue.md"), "---\ntype: Metric\ntitle: Net revenue\ndescription: |\n  Bookings less\n  refunds.\n---\n\n# Schema\n\nOrders total.\n");
+    const ftsTitle = (s: QMDStore) => (s.internal.db.prepare(
+      "SELECT f.title FROM documents_fts f JOIN documents d ON d.id = f.rowid WHERE d.path = 'revenue.md'",
+    ).get() as { title: string }).title;
+    let s = await open({ format: "okf" });
+    await s.update();
+    expect(ftsTitle(s)).toBe("Net revenue: Bookings less refunds.");
+    expect(await titles(s, onlyMetrics)).toEqual(["Net revenue"]);
+    const db = s.internal.db;
+    const row = db.prepare("SELECT d.hash, c.doc FROM documents d JOIN content c ON c.hash = d.hash WHERE d.path = 'revenue.md'")
+      .get() as { hash: string; doc: string };
+    expect(extractIndexedTitle(db, row.hash, row.doc, "revenue.md")).toBe("Net revenue: Bookings less refunds.");
+
+    s = await open({});
+    await s.update();
+    expect(ftsTitle(s)).toBe("Schema");
+    s = await open({ format: "okf" });
+    await s.update();
+    expect(ftsTitle(s)).toBe("Net revenue: Bookings less refunds.");
+  });
+
+  test("leaves the indexed title alone without a description or the format", () => {
+    const doc = (yaml: string) => `---\n${yaml}\n---\n\n# Schema\n`;
+    expect(indexedTitleFor("Orders", doc("type: T\ndescription: Rows"), "orders.md", "okf")).toBe("Orders: Rows");
+    expect(indexedTitleFor("Orders", doc("type: T\ndescription: '  '"), "orders.md", "okf")).toBe("Orders");
+    expect(indexedTitleFor("Orders", doc("type: T"), "orders.md", "okf")).toBe("Orders");
+    expect(indexedTitleFor("Schema", doc("description: Rows"), "orders.md", "okf")).toBe("Schema");
+    expect(indexedTitleFor("Schema", doc("type: T\ndescription: Rows"), "orders.md", null)).toBe("Schema");
   });
 
   test("keeps the format across a rename", async () => {

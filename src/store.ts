@@ -81,7 +81,7 @@ import type {
   CollectionConfig,
   ContextMap,
 } from "./collections.js";
-import { extractOkfTitle, METADATA_EXTRACTION_VERSION, type DocumentMetadata } from "./metadata.js";
+import { extractOkfIndexTitle, extractOkfTitle, METADATA_EXTRACTION_VERSION, type DocumentMetadata } from "./metadata.js";
 import { okfRankingFactor, parseCollectionFormat, type CollectionFormat } from "./okf.js";
 import { copyCommandProcessorSpec, snapshotProcessor, type DocumentProcessor } from "./processors.js";
 import { initializeProcessorSchema, requireProcessor, reindexProcessedFiles, removeProcessorState, renameProcessorState } from "./processor-store.js";
@@ -1162,9 +1162,10 @@ type FtsRefreshId = { id: number };
  */
 function refreshFtsRowsFromDocuments(db: Database, ...idSets: readonly FtsRefreshId[][]): void {
   const selectDoc = db.prepare(`
-    SELECT d.collection AS collection, d.path AS path, d.title AS title, content.doc AS body
+    SELECT d.collection AS collection, d.path AS path, d.title AS title, content.doc AS body, df.format AS format
     FROM documents d
     JOIN content ON content.hash = d.hash
+    LEFT JOIN document_formats df ON df.document_id = d.id
     WHERE d.id = ? AND d.active = 1
   `);
   const deleteRow = db.prepare(`DELETE FROM documents_fts WHERE rowid = ?`);
@@ -1175,12 +1176,12 @@ function refreshFtsRowsFromDocuments(db: Database, ...idSets: readonly FtsRefres
       deleteRow.run(id);
       // One document at a time: bodies are large and independently capped, so
       // a corpus-wide change set never builds one huge JS array here.
-      const doc = selectDoc.get(id) as { collection: string; path: string; title: string; body: string } | undefined;
+      const doc = selectDoc.get(id) as { collection: string; path: string; title: string; body: string; format: string | null } | undefined;
       if (!doc) continue;
       insertRow.run(
         id,
         normalizeCjkForFTS(`${doc.collection}/${doc.path}`),
-        normalizeCjkForFTS(doc.title),
+        normalizeCjkForFTS(indexedTitleFor(doc.title, doc.body, doc.path, doc.format)),
         normalizeCjkForFTS(doc.body)
       );
     }
@@ -1247,7 +1248,7 @@ function rebuildFTSForCjkNormalization(db: Database): void {
       )
     `);
 
-    type FtsRow = { id: number; collection: string; path: string; title: string; body: string; hash: string };
+    type FtsRow = { id: number; collection: string; path: string; title: string; body: string; hash: string; format: string | null };
 
     const insert = db.prepare(`INSERT INTO ${quotedRebuildTable}(rowid, filepath, title, body) VALUES (?, ?, ?, ?)`);
     const insertSnapshot = db.prepare(`INSERT INTO ${quotedSnapshotTable}(id, hash, filepath, title) VALUES (?, ?, ?, ?)`);
@@ -1262,7 +1263,7 @@ function rebuildFTSForCjkNormalization(db: Database): void {
         insert.run(
           row.id,
           normalizeCjkForFTS(filepath),
-          normalizeCjkForFTS(row.title),
+          normalizeCjkForFTS(indexedTitleFor(row.title, row.body, row.path, row.format)),
           normalizeCjkForFTS(row.body)
         );
         insertSnapshot.run(row.id, row.hash, filepath, row.title);
@@ -1273,9 +1274,10 @@ function rebuildFTSForCjkNormalization(db: Database): void {
     // transaction. Holding a better-sqlite3 iterator open while beginning a
     // transaction on the same connection raises "database is busy".
     const selectBatch = db.prepare(`
-      SELECT d.id, d.hash, d.collection, d.path, d.title, content.doc as body
+      SELECT d.id, d.hash, d.collection, d.path, d.title, content.doc as body, df.format
       FROM documents d
       JOIN content ON content.hash = d.hash
+      LEFT JOIN document_formats df ON df.document_id = d.id
       WHERE d.active = 1
         AND d.id > ?
       ORDER BY d.id
@@ -2426,6 +2428,9 @@ async function reindexCollectionIn(
     const extraction = syncDocumentMetadata(db, documentId, content, path,
       { onlyIfStale: !contentChanged, format });
     if (extraction?.error) metadataErrors++;
+    // The FTS row was written before the format row; an OKF title includes its
+    // description, so rewrite it now that the format is current.
+    if (extraction && (format === "okf" || existing)) rebuildDocumentFTS(db, documentId);
 
     processed++;
     options?.onProgress?.({ file: relativeFile, current: processed, total });
@@ -4040,6 +4045,15 @@ export function extractTitle(content: string, filename: string): string {
   return filename.replace(/\.[^.]+$/, "").split("/").pop() || filename;
 }
 
+/**
+ * Title written to the FTS title column and embedded with each chunk. For an
+ * OKF document it adds the frontmatter `description`; results still show the
+ * stored title.
+ */
+export function indexedTitleFor(title: string, content: string, filename: string, format: string | null | undefined): string {
+  return format === "okf" ? extractOkfIndexTitle(content, filename, title) : title;
+}
+
 /** Title of a document in a collection with the given format. */
 export function extractDocumentTitle(content: string, filename: string, format?: CollectionFormat): string {
   return (format === "okf" ? extractOkfTitle(content, filename) : null) ?? extractTitle(content, filename);
@@ -4057,7 +4071,8 @@ export function extractIndexedTitle(db: Database, hash: string, content: string,
     WHERE d.hash = ? AND d.active = 1
     LIMIT 1
   `).get(hash) as { format: string } | null | undefined;
-  return extractDocumentTitle(content, filename, parseCollectionFormat(row?.format, filename));
+  const format = parseCollectionFormat(row?.format, filename);
+  return indexedTitleFor(extractDocumentTitle(content, filename, format), content, filename, format);
 }
 
 // =============================================================================
@@ -4073,13 +4088,14 @@ export function insertContent(db: Database, hash: string, content: string, creat
     .run(hash, content, createdAt);
 }
 
-function rebuildDocumentFTS(db: Database, documentId: number): void {
+export function rebuildDocumentFTS(db: Database, documentId: number): void {
   const row = db.prepare(`
-    SELECT d.id, d.collection, d.path, d.title, content.doc as body
+    SELECT d.id, d.collection, d.path, d.title, content.doc as body, df.format
     FROM documents d
     JOIN content ON content.hash = d.hash
+    LEFT JOIN document_formats df ON df.document_id = d.id
     WHERE d.id = ? AND d.active = 1
-  `).get(documentId) as { id: number; collection: string; path: string; title: string; body: string } | undefined;
+  `).get(documentId) as { id: number; collection: string; path: string; title: string; body: string; format: string | null } | undefined;
 
   db.prepare(`DELETE FROM documents_fts WHERE rowid = ?`).run(documentId);
   if (!row) return;
@@ -4090,7 +4106,7 @@ function rebuildDocumentFTS(db: Database, documentId: number): void {
   `).run(
     row.id,
     normalizeCjkForFTS(`${row.collection}/${row.path}`),
-    normalizeCjkForFTS(row.title),
+    normalizeCjkForFTS(indexedTitleFor(row.title, row.body, row.path, row.format)),
     normalizeCjkForFTS(row.body)
   );
 }
