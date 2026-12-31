@@ -67,9 +67,11 @@ describe("OKF metadata", () => {
 describe("OKF titles", () => {
   const doc = (yaml: string) => `---\n${yaml}\n---\n\n# Schema\n`;
 
-  test("prefers the frontmatter title, then the file name", () => {
+  test("prefers the frontmatter title, then the first heading, then the file name", () => {
     expect(extractDocumentTitle(doc("type: T\ntitle: Orders"), "tables/orders.md", "okf")).toBe("Orders");
-    expect(extractDocumentTitle(doc("type: T"), "tables/orders.md", "okf")).toBe("orders");
+    expect(extractDocumentTitle(doc("type: T"), "tables/orders.md", "okf")).toBe("Schema");
+    expect(extractDocumentTitle("---\ntype: T\n---\n\nNo heading.\n", "tables/orders.md", "okf")).toBe("orders");
+    expect(extractDocumentTitle(doc("type: T\ntitle: '  '"), "tables/orders.md", "okf")).toBe("Schema");
     expect(extractDocumentTitle(doc("okf_version: '0.3'\ntitle: Acme"), "index.md", "okf")).toBe("Acme");
   });
 

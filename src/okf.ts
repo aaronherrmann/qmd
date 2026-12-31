@@ -89,16 +89,15 @@ export function okfMetadataEntries(frontmatter: Record<string, unknown>, path: s
 }
 
 /**
- * Title of an OKF file, or null to use QMD's ordinary title rules. A concept
- * without a `title` is named after its file, because its first heading is
- * usually a conventional section such as "Schema" (§4.2).
+ * Title of an OKF file, or null to use QMD's ordinary title rules (first
+ * heading, then file name). Only a frontmatter `title` overrides them: many
+ * notes carry a `type` without a `title`, and their first heading names them
+ * better than a file name such as an export ID.
  */
 export function okfTitle(frontmatter: Record<string, unknown>, path: string): string | null {
-  const concept = isOkfConcept(frontmatter, path);
-  if (!concept && filenameOf(path) !== "index.md") return null;
+  if (!isOkfConcept(frontmatter, path) && filenameOf(path) !== "index.md") return null;
   const title = frontmatter["title"];
-  if (typeof title === "string" && title.trim()) return title.replace(/\s+/g, " ").trim();
-  return concept ? filenameOf(path).replace(/\.md$/, "") : null;
+  return typeof title === "string" && title.trim() ? title.replace(/\s+/g, " ").trim() : null;
 }
 
 // =============================================================================
