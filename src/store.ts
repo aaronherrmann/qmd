@@ -5940,6 +5940,71 @@ function uniqueExpansions(expansions: ExpandedQuery[]): ExpandedQuery[] {
   });
 }
 
+// Function words that are not already in INTENT_STOP_WORDS. A rewrite that
+// shares only these with the query ("How should an") says nothing about it.
+const EXPANSION_STOP_WORDS = new Set([
+  "been", "being", "could", "had", "its", "most", "much", "must", "one", "should",
+  "than", "their", "then", "there", "these", "they", "those", "use", "used",
+  "using", "was", "way", "were", "while", "whose", "would",
+]);
+
+/** Lowercase words of a text without function words or possessive endings. */
+function expansionTerms(text: string): string[] {
+  return (text.toLowerCase().match(/[\p{L}\p{N}]+(?:['’][\p{L}]+)?/gu) ?? [])
+    .map(t => t.replace(/['’].*$/u, ""))
+    .filter(t => t.length > 1 && !INTENT_STOP_WORDS.has(t) && !EXPANSION_STOP_WORDS.has(t));
+}
+
+/** Same word or a close variant: "auth"/"authentication", "company"/"companies". */
+function isSameTerm(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) < 3) return false;
+  return a.startsWith(b) || b.startsWith(a) || (a.length > 5 && a.slice(0, 5) === b.slice(0, 5));
+}
+
+/** The model got stuck repeating itself: a long text made of few distinct words. */
+function isLooping(text: string): boolean {
+  const words = text.toLowerCase().split(/\s+/).filter(Boolean);
+  return words.length >= 30 && new Set(words).size / words.length < 0.35;
+}
+
+/**
+ * Drop rewrites that can only add noise (#909). Each rewrite adds a ranked list
+ * to the fusion, and a keyword list for "How should an" matches almost any
+ * document, so it pushes real matches down. Dropped are:
+ *
+ * - rewrites that share no content word with the query
+ * - lex lines cut off mid-phrase: the start of a vec line that goes on to
+ *   mention query words the lex line lost ("definition of gross" next to
+ *   "definition of gross margin in business")
+ * - rewrites where the model looped
+ *
+ * The word check is skipped when the query has no content words or is not in
+ * Latin script, where sharing a word is not a usable signal.
+ */
+export function filterExpansions(query: string, expansions: ExpandedQuery[]): ExpandedQuery[] {
+  const queryTerms = expansionTerms(query);
+  const comparable = queryTerms.length > 0 && queryTerms.every(t => /^[\p{Script=Latin}\p{N}]+$/u.test(t));
+  const covered = (text: string): number => {
+    const terms = expansionTerms(text);
+    return queryTerms.filter(q => terms.some(t => isSameTerm(q, t))).length;
+  };
+
+  const cleaned = expansions
+    .map(e => ({ ...e, query: e.query.replace(/<\/?think>/g, "").trim() }))
+    .filter(e => e.query.length > 0 && !isLooping(e.query));
+  if (!comparable) return cleaned;
+
+  const vecLines = cleaned.filter(e => e.type === "vec").map(e => e.query);
+  return cleaned.filter(e => {
+    const own = covered(e.query);
+    if (own === 0) return false;
+    if (e.type !== "lex") return true;
+    const lex = e.query.toLowerCase();
+    return !vecLines.some(vec => vec.toLowerCase().startsWith(lex) && covered(vec) > own);
+  });
+}
+
 export async function expandQuery(query: string, model: string = DEFAULT_QUERY_MODEL, db: Database, llmOverride?: LlamaCpp): Promise<ExpandedQuery[]> {
   // Check cache first — stored as JSON preserving types. Intent is
   // deliberately absent from both the cache key and the generation call:
@@ -5969,10 +6034,10 @@ export async function expandQuery(query: string, model: string = DEFAULT_QUERY_M
   const results = await llm.expandQuery(query);
 
   // Map Queryable[] → ExpandedQuery[] (same shape, decoupled from llm.ts internals).
-  // Filter out entries that duplicate the original query text.
-  const expanded = uniqueExpansions(results
+  // Filter out entries that duplicate the original query text or are noise.
+  const expanded = filterExpansions(query, uniqueExpansions(results
     .filter(r => r.text !== query)
-    .map(r => ({ type: r.type, query: r.text })));
+    .map(r => ({ type: r.type, query: r.text }))));
 
   if (expanded.length > 0) {
     setCachedResult(db, cacheKey, JSON.stringify(expanded));
