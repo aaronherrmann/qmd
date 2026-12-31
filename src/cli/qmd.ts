@@ -125,7 +125,8 @@ import {
   type ListMetadataResult,
 } from "../metadata-store.js";
 import { formatMetadataKeySummaries, formatMetadataOverview } from "../metadata-format.js";
-import type { DocumentMetadata } from "../metadata.js";
+import { readFrontmatter, type DocumentMetadata } from "../metadata.js";
+import type { CollectionFormat } from "../okf.js";
 import { parseMetadataFilter, parseMetadataMatch, type MetadataFilter, type MetadataMatch } from "../metadata-filter.js";
 import { hasVectorIndex, storedEmbedding } from "../vec-layout.js";
 import { RemoteEmbedder, isRemoteEmbedModel } from "../remote-embed.js";
@@ -1938,7 +1939,7 @@ function collectionGlobFromCli(values: { mask?: unknown; glob?: unknown }): stri
   return mask ?? glob ?? DEFAULT_GLOB;
 }
 
-async function collectionAdd(pwd: string, globPattern: string, name?: string): Promise<void> {
+async function collectionAdd(pwd: string, globPattern: string, name?: string, okf: boolean = false): Promise<void> {
   // If name not provided, generate from pwd basename
   let collName = name;
   if (!collName) {
@@ -1969,8 +1970,10 @@ async function collectionAdd(pwd: string, globPattern: string, name?: string): P
   // Typing a path does not approve unrelated processor commands in this config.
   const mayRefreshTrust = !collectSensitiveSnapshot().processors?.length || localConfigIsFullyTrusted();
   // Add to YAML config + sync to SQLite
-  const { addCollection } = await import("../collections.js");
+  const { addCollection, updateCollectionSettings } = await import("../collections.js");
   addCollection(collName, pwd, globPattern);
+  const declaresOkf = declaresOkfBundle(pwd);
+  if (okf || declaresOkf) updateCollectionSettings(collName, { format: "okf" });
   // The user just typed this path, so it needs no separate approval (#889).
   if (mayRefreshTrust) trustCurrentConfig();
   resyncConfig();
@@ -1980,6 +1983,38 @@ async function collectionAdd(pwd: string, globPattern: string, name?: string): P
   const newColl = getCollectionFromYaml(collName);
   await indexFiles(pwd, globPattern, collName, false, newColl?.ignore);
   console.log(`${c.green}✓${c.reset} Collection '${collName}' created successfully`);
+  if (declaresOkf && !okf) {
+    console.log(`Reading it as Open Knowledge Format, because its index.md sets okf_version. Turn off with 'qmd collection format ${collName} none'`);
+  }
+}
+
+/** Whether a folder says it is an OKF bundle: `okf_version` in its root index.md (OKF §8.1). */
+function declaresOkfBundle(dir: string): boolean {
+  try {
+    return readFrontmatter(readFileSync(pathJoin(dir, "index.md"), "utf-8"))?.["okf_version"] !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/** Set or clear a collection's document format, then re-read its files. */
+async function collectionSetFormat(name: string, format: CollectionFormat | null): Promise<void> {
+  const { updateCollectionSettings } = await import("../collections.js");
+  const collection = getCollectionFromYaml(name);
+  if (!collection) {
+    console.error(`Collection not found: ${name}`);
+    process.exit(1);
+  }
+  if ((collection.format ?? null) === format) {
+    console.log(`Collection '${name}' already ${format ? `uses format '${format}'` : "has no format"}`);
+    return;
+  }
+  updateCollectionSettings(name, { format });
+  resyncConfig();
+  await indexFiles(collection.path, collection.pattern, name, true, collection.ignore);
+  console.log(format ? `✓ Collection '${name}' now uses format '${format}'` : `✓ Cleared the format of '${name}'`);
+  // Titles are part of each embedding, and the format decides the title.
+  console.log(`Run 'qmd embed --force -c ${name}' to refresh its embeddings`);
 }
 
 /** Inspect leftover index state without materializing model defaults in YAML. */
@@ -2093,7 +2128,7 @@ function collectionMetadata(collectionNames: string[], options: ListMetadataOpti
     keyOffsetLabel: "--key-offset",
     emptyMessage: selection
       ? "No metadata matches. Run 'qmd collection metadata' without --match or --filter to see which keys exist."
-      : "No metadata found. Add qmd.metadata frontmatter and run 'qmd update'.",
+      : "No metadata found. Add qmd.metadata frontmatter and run 'qmd update', or run 'qmd collection format <name> okf' if the files use Open Knowledge Format.",
     colors: c,
   }));
 }
@@ -3467,6 +3502,7 @@ function parseCLI() {
       // Collection options
       name: { type: "string" },  // collection name
       mask: { type: "string" },  // glob pattern
+      okf: { type: "boolean" },  // collection add: read Open Knowledge Format frontmatter
       glob: { type: "string" },  // alias for --mask (OpenClaw / #536)
       // Embed options
       force: { type: "boolean", short: "f" },
@@ -4908,7 +4944,7 @@ if (isMain) {
             process.exit(1);
           }
 
-          await collectionAdd(resolvedPwd, globPattern, name);
+          await collectionAdd(resolvedPwd, globPattern, name, !!cli.values.okf);
           break;
         }
 
@@ -4960,6 +4996,19 @@ if (isMain) {
           } else {
             console.log(`✓ Cleared update command for '${name}'`);
           }
+          break;
+        }
+
+        case "format": {
+          const name = cli.args[1];
+          const value = cli.args[2];
+          if (!name || (value !== "okf" && value !== "none")) {
+            console.error("Usage: qmd collection format <name> okf|none");
+            console.error("  okf   Read Open Knowledge Format frontmatter as titles, metadata and trust");
+            console.error("  none  Treat files as plain documents");
+            process.exit(1);
+          }
+          await collectionSetFormat(name, value === "none" ? null : value);
           break;
         }
 
@@ -5029,7 +5078,7 @@ if (isMain) {
           console.log("");
           console.log("Commands:");
           console.log("  list                      List all collections");
-          console.log("  add <path> [--name NAME] [--mask|--glob GLOB]  Add a collection");
+          console.log("  add <path> [--name NAME] [--mask|--glob GLOB] [--okf]  Add a collection");
           console.log("  remove <name>             Remove a collection");
           console.log("  rename <old> <new>        Rename a collection");
           console.log("  show <name>               Show collection details");
@@ -5041,6 +5090,7 @@ if (isMain) {
           console.log("    --value-limit <n>       Values per key (default 10), --value-offset <n> pages, --all-values removes the window");
           console.log("    --sort count|value      Value order (default count), --min-count <n> drops the tail");
           console.log("  update-cmd <name> [cmd]   Set pre-update command (e.g., 'git pull')");
+          console.log("  format <name> okf|none    Read Open Knowledge Format frontmatter, or stop");
           console.log("  include <name>            Include in default queries");
           console.log("  exclude <name>            Exclude from default queries");
           console.log("");

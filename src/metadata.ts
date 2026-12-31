@@ -144,16 +144,22 @@ export function extractDocumentMetadata(content: string, path: string, format?: 
   }
 }
 
-/** Title from an OKF file's frontmatter, or null when the ordinary title rules apply. */
-export function extractOkfTitle(content: string, path: string): string | null {
+/** Leading frontmatter as a mapping, or null when it is absent, oversized or not a valid mapping. */
+export function readFrontmatter(content: string): Record<string, unknown> | null {
   const frontmatterYaml = getFrontmatterYaml(content);
   if (frontmatterYaml === null || Buffer.byteLength(frontmatterYaml, "utf-8") > METADATA_LIMITS.maxFrontmatterBytes) return null;
   try {
     const frontmatter: unknown = YAML.parse(frontmatterYaml, { maxAliasCount: METADATA_LIMITS.maxYamlAliasCount });
-    return isPlainObject(frontmatter) ? okfTitle(frontmatter, path) : null;
+    return isPlainObject(frontmatter) ? frontmatter : null;
   } catch {
     return null;
   }
+}
+
+/** Title from an OKF file's frontmatter, or null when the ordinary title rules apply. */
+export function extractOkfTitle(content: string, path: string): string | null {
+  const frontmatter = readFrontmatter(content);
+  return frontmatter ? okfTitle(frontmatter, path) : null;
 }
 
 function mergeOkfMetadata(frontmatter: Record<string, unknown>, path: string, explicit: DocumentMetadata): DocumentMetadata {

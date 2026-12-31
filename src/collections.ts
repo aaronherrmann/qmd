@@ -896,7 +896,7 @@ export class CollectionConfigScope {
   /** Update a collection's settings. Returns false when it does not exist. */
   updateCollectionSettings(
     name: string,
-    settings: { update?: string | null; includeByDefault?: boolean }
+    settings: { update?: string | null; includeByDefault?: boolean; format?: CollectionFormat | null }
   ): boolean {
     return this.mutateConfig((config) => {
       const collection = config.collections[name];
@@ -917,6 +917,12 @@ export class CollectionConfigScope {
         } else {
           collection.includeByDefault = settings.includeByDefault;
         }
+      }
+
+      if (settings.format === null) {
+        delete collection.format;
+      } else if (settings.format !== undefined) {
+        collection.format = settings.format;
       }
 
       return { value: true, changed: true };
@@ -1396,7 +1402,7 @@ export function getDefaultCollectionNames(): string[] {
 /** Update a collection's settings in the default scope. */
 export function updateCollectionSettings(
   name: string,
-  settings: { update?: string | null; includeByDefault?: boolean }
+  settings: { update?: string | null; includeByDefault?: boolean; format?: CollectionFormat | null }
 ): boolean {
   return defaultScope.updateCollectionSettings(name, settings);
 }

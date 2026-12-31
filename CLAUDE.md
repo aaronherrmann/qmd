@@ -62,6 +62,10 @@ qmd collection metadata mynotes --key-limit 50 --key-offset 50   # next page of 
 qmd collection update-cmd mynotes 'git pull --ff-only'
 qmd collection update-cmd mynotes            # clear
 
+# Read Open Knowledge Format frontmatter, or stop (add --okf does the same for a new collection)
+qmd collection format mynotes okf
+qmd collection format mynotes none
+
 # Include or exclude from default (unscoped) queries
 qmd collection exclude mynotes
 qmd collection include mynotes

@@ -906,7 +906,7 @@ collections:
 | `collections.<name>.path` | per-collection | Absolute directory to index. |
 | `collections.<name>.pattern` | per-collection | Glob mask. Set via `qmd collection add --mask`. Default `**/*.md`. Comma-separated lists and brace groups (`{a,b}`) are a union of patterns. |
 | `collections.<name>.ignore` | per-collection | Glob patterns excluded from indexing — useful to stop nested collections double-indexing. **YAML-only — no CLI command sets this.** Additive with QMD's built-in exclusions (`node_modules`, `.git`, `.cache`, `vendor`, `dist`, `build`), which you cannot un-ignore. |
-| `collections.<name>.format` | per-collection | Document format whose frontmatter is indexed as metadata. The only value is `okf`; see [Open Knowledge Format](#open-knowledge-format). **YAML-only.** |
+| `collections.<name>.format` | per-collection | Document format whose frontmatter is indexed as metadata. The only value is `okf`; see [Open Knowledge Format](#open-knowledge-format). Set via `qmd collection add --okf` or `qmd collection format`. |
 | `collections.<name>.update` | per-collection | Bash command run before `qmd update` re-indexes this collection. Set via `qmd collection update-cmd`. |
 | `collections.<name>.includeByDefault` | per-collection | Whether unscoped queries search it. Toggle with `qmd collection include`/`exclude`. Default `true`. |
 | `collections.<name>.context` | per-collection | Path-prefix → description map; the most specific (longest) matching prefix wins. Set via `qmd context add`. |
@@ -1132,16 +1132,17 @@ JSON output (`--format json`), the SDK, MCP structured results, and the HTTP end
 
 ### Open Knowledge Format
 
-[OKF](https://github.com/open-knowledge-format/open-knowledge-format) bundles keep their fields at the top level of the frontmatter instead of under `qmd.metadata`. Declare the format on a collection to index them:
+[OKF](https://github.com/open-knowledge-format/open-knowledge-format) bundles keep their fields at the top level of the frontmatter instead of under `qmd.metadata`. Turn the format on when you add the collection, or later:
 
-```yaml
-collections:
-  analytics:
-    path: ~/bundles/analytics
-    format: okf
+```sh
+qmd collection add ~/bundles/analytics --name analytics --okf
+qmd collection format notes okf     # an existing collection
+qmd collection format notes none    # back to plain documents
 ```
 
-Run `qmd update`, then filter as usual:
+`--okf` is not needed for a folder whose root `index.md` sets `okf_version`, because `qmd collection add` recognizes it as a bundle. The setting is stored as `format: okf` on the collection in `index.yml`.
+
+Then filter as usual:
 
 ```sh
 qmd search "revenue" -c analytics --filter '{"field":"type","operator":"eq","value":"Metric"}'
@@ -1152,7 +1153,7 @@ qmd search "revenue" -c analytics --filter '{"field":"type","operator":"eq","val
 - `verified.tier` is derived for every concept: `human-reviewed`, `machine-confirmed`, or `unverified`. Only verifications at or after `generated.at` count.
 - `qmd.metadata` wins when both define a key. OKF values that metadata cannot hold are left out, and the document stays searchable and filterable.
 - Files that are not concepts (`index.md`, `log.md`, Markdown without a `type`) are indexed without OKF metadata.
-- The document title is the frontmatter `title`, or the file name when a concept has none. Titles are part of each embedding, so run `qmd embed --force` after adding or removing `format` on a collection that already has embeddings.
+- The document title is the frontmatter `title`, or the file name when a concept has none. Titles are part of each embedding, so run `qmd embed --force -c <name>` after changing the format of a collection that already has embeddings.
 
 Every search also ranks OKF documents by trust. Relevance still decides; trust scales it, including the reranker's scores:
 

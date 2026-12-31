@@ -3229,3 +3229,63 @@ fi
     }
   });
 });
+
+describe("collection format", () => {
+  const concept = "---\ntype: Metric\ntitle: Gross margin\n---\n\n# Schema\n\nRevenue minus cost.\n";
+
+  async function setup(prefix: string, files: Record<string, string>) {
+    const env = await createIsolatedTestEnv(prefix);
+    const dir = await mkdtemp(join(testDir, `${prefix}-`));
+    for (const [name, content] of Object.entries(files)) await writeFile(join(dir, name), content);
+    const run = (...args: string[]) => runQmd(args, { cwd: dir, dbPath: env.dbPath, configDir: env.configDir });
+    const title = async () => JSON.parse((await run("search", "revenue", "--json")).stdout)[0].title;
+    return { dir, run, title };
+  }
+
+  test("add --okf reads the frontmatter without editing the config", async () => {
+    const { dir, run, title } = await setup("okf-flag", { "margin.md": concept });
+    const added = await run("collection", "add", dir, "--name", "kb", "--okf");
+    expect(added.exitCode).toBe(0);
+    expect(added.stdout).not.toContain("okf_version");
+    expect(await title()).toBe("Gross margin");
+    expect((await run("collection", "metadata", "kb")).stdout).toContain("Metric");
+  });
+
+  test("add recognizes a declared bundle and says so", async () => {
+    const { dir, run, title } = await setup("okf-bundle", {
+      "index.md": "---\nokf_version: \"0.3\"\n---\n\n# Bundle\n", "margin.md": concept,
+    });
+    const added = await run("collection", "add", dir, "--name", "kb");
+    expect(added.stdout).toContain("qmd collection format kb none");
+    expect(await title()).toBe("Gross margin");
+  });
+
+  test("add leaves a folder that only uses `type` alone", async () => {
+    const { dir, run, title } = await setup("okf-plain", { "margin.md": concept });
+    await run("collection", "add", dir, "--name", "kb");
+    expect(await title()).toBe("Schema");
+    expect((await run("collection", "metadata", "kb")).stdout).toContain("qmd collection format <name> okf");
+  });
+
+  test("format switches an existing collection on and off at once", async () => {
+    const { dir, run, title } = await setup("okf-switch", { "margin.md": concept });
+    await run("collection", "add", dir, "--name", "kb");
+
+    const on = await run("collection", "format", "kb", "okf");
+    expect(on.exitCode).toBe(0);
+    expect(on.stdout).toContain("qmd embed --force -c kb");
+    expect(await title()).toBe("Gross margin");
+    expect((await run("collection", "show", "kb")).stdout).toContain("Format:   okf");
+    expect((await run("collection", "format", "kb", "okf")).stdout).toContain("already uses format 'okf'");
+
+    expect((await run("collection", "format", "kb", "none")).exitCode).toBe(0);
+    expect(await title()).toBe("Schema");
+    expect((await run("collection", "show", "kb")).stdout).not.toContain("Format:");
+  });
+
+  test("format rejects unknown values and collections", async () => {
+    const { run } = await setup("okf-invalid", {});
+    expect((await run("collection", "format", "kb", "yaml")).exitCode).toBe(1);
+    expect((await run("collection", "format", "kb", "okf")).stderr).toContain("Collection not found: kb");
+  });
+});
