@@ -7103,6 +7103,7 @@ export interface HybridQueryOptions {
   candidateLimit?: number;  // default RERANK_CANDIDATE_LIMIT
   explain?: boolean;        // include backend/RRF/rerank score traces
   intent?: string;          // domain intent hint for disambiguation
+  skipExpand?: boolean;     // search only the query as written, without LLM rewrites
   skipRerank?: boolean;     // skip LLM reranking, use only RRF scores
   chunkStrategy?: ChunkStrategy;
   hooks?: SearchHooks;
@@ -7195,6 +7196,7 @@ export async function hybridQuery(
   const filter = options?.filter;
   const explain = options?.explain ?? false;
   const intent = options?.intent;
+  const skipExpand = options?.skipExpand ?? false;
   const skipRerank = options?.skipRerank ?? false;
   const hooks = options?.hooks;
 
@@ -7217,18 +7219,17 @@ export async function hybridQuery(
     && topScore >= STRONG_SIGNAL_MIN_SCORE
     && (topScore - secondScore) >= STRONG_SIGNAL_MIN_GAP;
 
-  if (hasStrongSignal) hooks?.onStrongSignal?.(topScore);
-
-  // Step 2: Expand query (or skip if strong signal)
-  hooks?.onExpandStart?.();
-  signal?.throwIfAborted();
-  const expandStart = Date.now();
-  const expanded = hasStrongSignal
-    ? []
-    : await store.expandQuery(query);
-  signal?.throwIfAborted();
-
-  hooks?.onExpand?.(query, expanded, Date.now() - expandStart);
+  // Step 2: Expand query (or skip if strong signal, or if the caller said so)
+  let expanded: ExpandedQuery[] = [];
+  if (!skipExpand) {
+    if (hasStrongSignal) hooks?.onStrongSignal?.(topScore);
+    hooks?.onExpandStart?.();
+    signal?.throwIfAborted();
+    const expandStart = Date.now();
+    if (!hasStrongSignal) expanded = await store.expandQuery(query);
+    signal?.throwIfAborted();
+    hooks?.onExpand?.(query, expanded, Date.now() - expandStart);
+  }
   signal?.throwIfAborted();
 
   // Seed with initial FTS results (avoid re-running original query FTS)
@@ -7501,6 +7502,7 @@ export interface VectorSearchOptions {
   limit?: number;           // default 10
   minScore?: number;        // default 0.3
   intent?: string;          // domain intent hint for disambiguation
+  skipExpand?: boolean;     // search only the query as written, without LLM rewrites
   hooks?: Pick<SearchHooks, 'onExpand'>;
 }
 
@@ -7539,10 +7541,12 @@ export async function vectorSearchQuery(
   if (!hasVectors) return [];
 
   // Expand query — filter to vec/hyde only (lex queries target FTS, not vector)
-  const expandStart = Date.now();
-  const allExpanded = await store.expandQuery(query);
-  const vecExpanded = allExpanded.filter(q => q.type !== 'lex');
-  options?.hooks?.onExpand?.(query, vecExpanded, Date.now() - expandStart);
+  let vecExpanded: ExpandedQuery[] = [];
+  if (!options?.skipExpand) {
+    const expandStart = Date.now();
+    vecExpanded = (await store.expandQuery(query)).filter(q => q.type !== 'lex');
+    options?.hooks?.onExpand?.(query, vecExpanded, Date.now() - expandStart);
+  }
 
   // Run original + vec/hyde expanded through vector, sequentially — concurrent embed() hangs
   const embedModel = getLlm(store).embedModelName;

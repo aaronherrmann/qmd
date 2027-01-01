@@ -426,12 +426,15 @@ Intent-aware lex (C++ performance, not sports):
         intent: z.string().optional().describe(
           "Background context to disambiguate the query. Example: query='performance', intent='web page load times and Core Web Vitals'. Does not search on its own."
         ),
+        expand: z.boolean().optional().default(true).describe(
+          "Add LLM rewrites of 'query' to the search (default: true). Set to false for faster results. No effect on 'searches'."
+        ),
         rerank: z.boolean().optional().default(true).describe(
           "Rerank results using LLM (default: true). Set to false for faster results on CPU-only machines."
         ),
       }),
     },
-    track(async ({ query, searches, limit, minScore, candidateLimit, collections, filter, intent, rerank }, ctx) => {
+    track(async ({ query, searches, limit, minScore, candidateLimit, collections, filter, intent, expand, rerank }, ctx) => {
       // Require exactly one of `query` (plain text, auto-expanded) or `searches` (typed sub-queries).
       if (!query && (!searches || searches.length === 0)) {
         return {
@@ -474,6 +477,7 @@ Intent-aware lex (C++ performance, not sports):
         limit,
         minScore,
         candidateLimit,
+        expand,
         rerank,
         intent,
       });

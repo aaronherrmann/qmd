@@ -133,6 +133,7 @@ qmd multi-get "#abc123, #def456"
 --min-score <num>        # Minimum score threshold
 --full                   # Show full document content
 --intent <text>          # Describe what you're after to sharpen ranking (query)
+--no-expand              # Skip LLM query rewrites (query, vsearch; faster)
 --no-rerank              # Skip LLM reranking (faster, lower quality)
 --full-path              # Show on-disk paths instead of qmd:// URIs
 

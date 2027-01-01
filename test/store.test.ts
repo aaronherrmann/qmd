@@ -1458,6 +1458,36 @@ describe("Query expansion cache (#818)", () => {
     }
   });
 
+  test("skipExpand searches only the query as written and never calls the rewriting model", async () => {
+    const store = await createTestStore();
+    store.ensureVecTable(3);
+    store.llm = {
+      embedModelName: "skip-expand-model",
+      embedBatch: async (texts: string[]) => texts.map(() => ({ embedding: [1, 0, 0] })),
+    } as any;
+    const searchVecSpy = vi.fn<Store["searchVec"]>(async () => []);
+    store.searchVec = searchVecSpy;
+    const expandSpy = vi.fn<Store["expandQuery"]>(async () => [{ type: "vec", query: "rewritten" }]);
+    store.expandQuery = expandSpy;
+    const onExpand = vi.fn();
+    const onExpandStart = vi.fn();
+    try {
+      await hybridQuery(store, "q", { skipRerank: true, skipExpand: true, hooks: { onExpand, onExpandStart } });
+      await vectorSearchQuery(store, "q", { skipExpand: true, hooks: { onExpand } });
+      expect(searchVecSpy.mock.calls.map(call => call[0])).toEqual(["q", "q"]);
+      expect(expandSpy).not.toHaveBeenCalled();
+      expect(onExpand).not.toHaveBeenCalled();
+      expect(onExpandStart).not.toHaveBeenCalled();
+
+      searchVecSpy.mockClear();
+      await hybridQuery(store, "q", { skipRerank: true });
+      await vectorSearchQuery(store, "q");
+      expect(searchVecSpy.mock.calls.map(call => call[0])).toEqual(["q", "rewritten", "q", "rewritten"]);
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
   test("vectorSearchQuery searches each distinct cached expansion once", async () => {
     const store = await createTestStore();
     const embedModel = "dedupe-embed-model";

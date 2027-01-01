@@ -3307,3 +3307,17 @@ describe("collection format", () => {
     expect((await run("collection", "format", "kb", "okf")).stderr).toContain("Collection not found: kb");
   });
 });
+
+test("query --no-expand runs without the rewriting model", async () => {
+  // CI=true makes any LLM call fail, so this passes only if rewriting is skipped.
+  const env = await createIsolatedTestEnv("no-expand");
+  const dir = await mkdtemp(join(testDir, "no-expand-"));
+  await writeFile(join(dir, "note.md"), "# Quokka\n\nHabitat notes.\n");
+  const run = (...args: string[]) => runQmd(args, { cwd: dir, dbPath: env.dbPath, configDir: env.configDir, env: { CI: "true" } });
+  await run("collection", "add", dir, "--name", "notes");
+  const plain = await run("query", "quokka", "--no-expand", "--no-rerank", "--json");
+  expect(plain.exitCode).toBe(0);
+  expect(JSON.parse(plain.stdout)).toHaveLength(1);
+  expect(plain.stderr).not.toContain("Expanding");
+  expect((await run("query", "quokka", "--no-rerank", "--json")).exitCode).not.toBe(0);
+});
