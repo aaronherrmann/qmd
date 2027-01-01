@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { okfRankingFactor } from "../src/okf.js";
 import { createStore, type MetadataFilter, type QMDStore } from "../src/index.js";
 import { extractDocumentMetadata, METADATA_LIMITS } from "../src/metadata.js";
-import { extractDocumentTitle, extractIndexedTitle, indexedTitleFor } from "../src/store.js";
+import { DEFAULT_EMBED_MODEL, extractDocumentTitle, extractIndexedTitle, indexedTitleFor } from "../src/store.js";
 import type { Collection } from "../src/collections.js";
 
 const okf = (yaml: string, path = "metrics/revenue.md") =>
@@ -234,6 +234,42 @@ describe("OKF collections", () => {
     s.internal.db.exec("UPDATE documents_fts SET title = 'Net revenue'; UPDATE document_metadata SET extraction_version = 1");
     await s.update();
     expect(ftsTitle(s)).toBe("Net revenue: Bookings less refunds.");
+  });
+
+  test("marks embeddings for a refresh when the title of unchanged content changes", async () => {
+    const pending = (s: QMDStore) => s.internal.getHashesNeedingEmbedding(DEFAULT_EMBED_MODEL);
+    const embed = (s: QMDStore) => {
+      s.internal.ensureVecTable(3);
+      for (const { hash } of s.internal.db.prepare("SELECT hash FROM documents WHERE active = 1").all() as { hash: string }[]) {
+        s.internal.insertEmbedding(hash, 0, 0, new Float32Array([1, 0, 0]), DEFAULT_EMBED_MODEL, "2027-01-01T00:00:00.000Z");
+      }
+    };
+    let s = await open({});
+    await s.update();
+    const total = pending(s);
+    embed(s);
+    await s.update();
+    expect(pending(s)).toBe(0);
+
+    s = await open({ format: "okf" });
+    await s.update();
+    expect(pending(s)).toBe(total);
+    embed(s);
+    await s.update();
+    expect(pending(s)).toBe(0);
+
+    s.internal.db.exec("UPDATE document_metadata SET extraction_version = 1");
+    await s.update();
+    expect(pending(s)).toBe(total);
+    embed(s);
+
+    s = await open({});
+    await s.update();
+    expect(pending(s)).toBe(total);
+    embed(s);
+    s.internal.db.exec("UPDATE document_metadata SET extraction_version = 1");
+    await s.update();
+    expect(pending(s)).toBe(0);
   });
 
   test("leaves the indexed title alone without a description or the format", () => {

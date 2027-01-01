@@ -2,12 +2,11 @@ import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, stat
 import { resolve, relative, isAbsolute } from "node:path";
 import { createHash } from "node:crypto";
 import type { Database } from "./db.js";
-import { syncDocumentMetadata } from "./metadata-store.js";
 import { METADATA_EXTRACTION_VERSION } from "./metadata.js";
 import type { CollectionFormat } from "./okf.js";
 import {
   insertContent, insertDocument, updateDocument, updateDocumentTitle, deactivateDocument,
-  extractDocumentTitle, scanWriteBatch, cleanupOrphanedContent, rebuildDocumentFTS,
+  extractDocumentTitle, scanWriteBatch, cleanupOrphanedContent, syncIndexedDocument,
   type ReindexResult, type ReindexProgress,
 } from "./store.js";
 import {
@@ -278,10 +277,9 @@ function publishSource(db: Database, collection: string, source: string, verdict
           counts.updated++;
         } else counts.unchanged++;
       }
-      const extraction = syncDocumentMetadata(db, id, doc.markdown, path, { format });
+      const extraction = syncIndexedDocument(db, id, doc.markdown, path,
+        { format, existed: !!existing, contentChanged: existing?.hash !== hash });
       if (extraction?.error) counts.metadataErrors++;
-      // The FTS title of an OKF document depends on its format row, written just above.
-      if (format === "okf" || existing) rebuildDocumentFTS(db, id);
       db.prepare(`INSERT INTO processor_outputs(collection, source, path, hash) VALUES (?, ?, ?, ?)
         ON CONFLICT(collection, path) DO UPDATE SET hash = excluded.hash, current = 1`).run(collection, source, path, hash);
     }

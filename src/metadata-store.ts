@@ -180,7 +180,8 @@ export function replaceDocumentMetadata(db: Database, documentId: number, extrac
   replace();
 }
 
-function isDocumentMetadataCurrent(db: Database, documentId: number, format?: CollectionFormat): boolean {
+/** Whether stored metadata matches the current extraction rules and the collection's format. */
+export function isDocumentMetadataCurrent(db: Database, documentId: number, format?: CollectionFormat): boolean {
   const row = db.prepare(`
     SELECT dm.extraction_version, df.format
     FROM document_metadata dm

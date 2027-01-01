@@ -81,13 +81,14 @@ import type {
   CollectionConfig,
   ContextMap,
 } from "./collections.js";
-import { extractOkfIndexTitle, extractOkfTitle, METADATA_EXTRACTION_VERSION, type DocumentMetadata } from "./metadata.js";
+import { extractOkfIndexTitle, extractOkfTitle, METADATA_EXTRACTION_VERSION, type DocumentMetadata, type MetadataExtractionResult } from "./metadata.js";
 import { okfRankingFactor, parseCollectionFormat, type CollectionFormat } from "./okf.js";
 import { copyCommandProcessorSpec, snapshotProcessor, type DocumentProcessor } from "./processors.js";
 import { initializeProcessorSchema, requireProcessor, reindexProcessedFiles, removeProcessorState, renameProcessorState } from "./processor-store.js";
 import { compileMetadataFilter, type MetadataFilter } from "./metadata-filter.js";
 import {
   initializeMetadataSchema,
+  isDocumentMetadataCurrent,
   syncDocumentMetadata,
   countDocumentsPendingMetadata,
   getMetadataByFilepath,
@@ -2425,12 +2426,9 @@ async function reindexCollectionIn(
     upsertFileSyncState(db, collectionName, path, syncMtimeMs, size, hash, documentId);
 
     // Metadata extraction
-    const extraction = syncDocumentMetadata(db, documentId, content, path,
-      { onlyIfStale: !contentChanged, format });
+    const extraction = syncIndexedDocument(db, documentId, content, path,
+      { onlyIfStale: !contentChanged, format, existed: !!existing, contentChanged });
     if (extraction?.error) metadataErrors++;
-    // The FTS row was written before the format row; an OKF title includes its
-    // description, so rewrite it now that the format is current.
-    if (extraction && (format === "okf" || existing)) rebuildDocumentFTS(db, documentId);
 
     processed++;
     options?.onProgress?.({ file: relativeFile, current: processed, total });
@@ -4088,7 +4086,7 @@ export function insertContent(db: Database, hash: string, content: string, creat
     .run(hash, content, createdAt);
 }
 
-export function rebuildDocumentFTS(db: Database, documentId: number): void {
+function rebuildDocumentFTS(db: Database, documentId: number): void {
   const row = db.prepare(`
     SELECT d.id, d.collection, d.path, d.title, content.doc as body, df.format
     FROM documents d
@@ -4109,6 +4107,42 @@ export function rebuildDocumentFTS(db: Database, documentId: number): void {
     normalizeCjkForFTS(indexedTitleFor(row.title, row.body, row.path, row.format)),
     normalizeCjkForFTS(row.body)
   );
+}
+
+/** Fingerprint of vectors whose title is out of date. Matches no model, so `qmd embed` replaces them. */
+const STALE_TITLE_FINGERPRINT = "stale-title";
+
+/**
+ * Update a document's metadata, then everything derived from its format. Every
+ * indexing path calls this after writing the document: the FTS row is written
+ * before the format row, and an OKF document's indexed title includes its
+ * `description`, so the FTS row is rewritten here.
+ *
+ * That title is also part of each embedding. Vectors are keyed by content, so
+ * when a format or extraction change alters the title of unchanged content,
+ * they are marked for the next `qmd embed`. Local vectors stay searchable until
+ * then; a remote model's search asks for the re-embed first.
+ */
+export function syncIndexedDocument(
+  db: Database,
+  documentId: number,
+  content: string,
+  path: string,
+  options: { format?: CollectionFormat; existed: boolean; contentChanged: boolean; onlyIfStale?: boolean },
+): MetadataExtractionResult | null {
+  const { format, existed, contentChanged, onlyIfStale } = options;
+  const previousFormat = (db.prepare(`SELECT format FROM document_formats WHERE document_id = ?`)
+    .get(documentId) as { format: string } | null | undefined)?.format;
+  const wasCurrent = isDocumentMetadataCurrent(db, documentId, format);
+  const extraction = syncDocumentMetadata(db, documentId, content, path, { onlyIfStale, format });
+  if (!extraction) return null;
+  if (format === "okf" || existed) rebuildDocumentFTS(db, documentId);
+  if (existed && !contentChanged && !wasCurrent && (format === "okf" || previousFormat === "okf")) {
+    withLazyContentVectorMigration(db, () => db.prepare(
+      `UPDATE content_vectors SET embed_fingerprint = ? WHERE hash = (SELECT hash FROM documents WHERE id = ?)`,
+    ).run(STALE_TITLE_FINGERPRINT, documentId));
+  }
+  return extraction;
 }
 
 /**

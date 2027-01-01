@@ -1148,7 +1148,7 @@ qmd search "revenue" -c analytics --filter '{"field":"type","operator":"eq","val
 - `verified.tier` is derived for every concept: `human-reviewed`, `machine-confirmed`, or `unverified`. Only verifications at or after `generated.at` count.
 - `qmd.metadata` wins when both define a key. OKF values that metadata cannot hold are left out, and the document stays searchable and filterable.
 - Files that are not concepts (`index.md`, `log.md`, Markdown without a `type`) are indexed without OKF metadata.
-- The document title is the frontmatter `title`. A concept without one keeps the usual title: its first heading, or the file name. A concept's `description` is indexed and embedded with its title, so keyword search weights it like the title and every chunk carries it; results still show the title alone. Titles are part of each embedding, so run `qmd embed --force -c <name>` after changing the format of a collection that already has embeddings.
+- The document title is the frontmatter `title`. A concept without one keeps the usual title: its first heading, or the file name. A concept's `description` is indexed and embedded with its title, so keyword search weights it like the title and every chunk carries it; results still show the title alone. Titles are part of each embedding, so after a format change `qmd embed` refreshes them; until then, vector search with a local model uses the old ones.
 
 Every search also ranks OKF documents by trust. Relevance still decides; trust scales it, including the reranker's scores:
 

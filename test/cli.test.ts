@@ -3239,7 +3239,7 @@ describe("collection format", () => {
     for (const [name, content] of Object.entries(files)) await writeFile(join(dir, name), content);
     const run = (...args: string[]) => runQmd(args, { cwd: dir, dbPath: env.dbPath, configDir: env.configDir });
     const title = async () => JSON.parse((await run("search", "revenue", "--json")).stdout)[0].title;
-    return { dir, run, title };
+    return { dir, run, title, dbPath: env.dbPath };
   }
 
   test("add --okf reads the frontmatter without editing the config", async () => {
@@ -3273,7 +3273,7 @@ describe("collection format", () => {
 
     const on = await run("collection", "format", "kb", "okf");
     expect(on.exitCode).toBe(0);
-    expect(on.stdout).toContain("qmd embed --force -c kb");
+    expect(on.stdout).toContain("Run 'qmd embed'");
     expect(await title()).toBe("Gross margin");
     expect((await run("collection", "show", "kb")).stdout).toContain("Format:   okf");
     expect((await run("collection", "format", "kb", "okf")).stdout).toContain("already uses format 'okf'");
@@ -3281,6 +3281,24 @@ describe("collection format", () => {
     expect((await run("collection", "format", "kb", "none")).exitCode).toBe(0);
     expect(await title()).toBe("Schema");
     expect((await run("collection", "show", "kb")).stdout).not.toContain("Format:");
+  });
+
+  test("descriptions reach the keyword index on add, format and update", async () => {
+    const described = concept.replace("title: Gross margin", "title: Gross margin\ndescription: Profit per sale");
+    const { dir, run, dbPath } = await setup("okf-description", { "margin.md": described });
+    const ftsTitle = () => {
+      const db = openDatabase(dbPath);
+      try { return (db.prepare("SELECT title FROM documents_fts").get() as { title: string }).title; } finally { db.close(); }
+    };
+    await run("collection", "add", dir, "--name", "kb", "--okf");
+    expect(ftsTitle()).toBe("Gross margin: Profit per sale");
+    await run("collection", "format", "kb", "none");
+    expect(ftsTitle()).toBe("Schema");
+    await run("collection", "format", "kb", "okf");
+    expect(ftsTitle()).toBe("Gross margin: Profit per sale");
+    await writeFile(join(dir, "margin.md"), described.replace("per sale", "per order"));
+    await run("update");
+    expect(ftsTitle()).toBe("Gross margin: Profit per order");
   });
 
   test("format rejects unknown values and collections", async () => {

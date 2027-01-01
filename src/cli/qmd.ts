@@ -103,6 +103,7 @@ import {
   createStore,
   getDefaultDbPath,
   reindexCollection,
+  syncIndexedDocument,
   scanWriteBatch,
   REINDEX_MAX_FILE_SIZE,
   generateEmbeddings,
@@ -114,7 +115,6 @@ import {
   type ChunkStrategy,
 } from "../store.js";
 import {
-  syncDocumentMetadata,
   countDocumentsPendingMetadata,
   countDocumentsWithMetadata,
   countMetadataKeys,
@@ -2011,10 +2011,10 @@ async function collectionSetFormat(name: string, format: CollectionFormat | null
   }
   updateCollectionSettings(name, { format });
   resyncConfig();
-  await indexFiles(collection.path, collection.pattern, name, true, collection.ignore);
+  // Also marks embeddings for a refresh, because the format decides the title
+  // that is part of each one; the indexer then points to 'qmd embed'.
+  await indexFiles(collection.path, collection.pattern, name, false, collection.ignore);
   console.log(format ? `✓ Collection '${name}' now uses format '${format}'` : `✓ Cleared the format of '${name}'`);
-  // Titles are part of each embedding, and the format decides the title.
-  console.log(`Run 'qmd embed --force -c ${name}' to refresh its embeddings`);
 }
 
 /** Inspect leftover index state without materializing model defaults in YAML. */
@@ -2363,8 +2363,8 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
     }
 
     // Unchanged content still backfills missing or stale extraction state.
-    const extraction = syncDocumentMetadata(db, documentId, content, path,
-      { onlyIfStale: !contentChanged, format });
+    const extraction = syncIndexedDocument(db, documentId, content, path,
+      { onlyIfStale: !contentChanged, format, existed: !!existing, contentChanged });
     if (extraction?.error) metadataErrors++;
 
     processed++;
