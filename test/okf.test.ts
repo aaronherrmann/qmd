@@ -229,6 +229,11 @@ describe("OKF collections", () => {
     s = await open({ format: "okf" });
     await s.update();
     expect(ftsTitle(s)).toBe("Net revenue: Bookings less refunds.");
+
+    // An index built before descriptions were indexed: unchanged file, older extraction version.
+    s.internal.db.exec("UPDATE documents_fts SET title = 'Net revenue'; UPDATE document_metadata SET extraction_version = 1");
+    await s.update();
+    expect(ftsTitle(s)).toBe("Net revenue: Bookings less refunds.");
   });
 
   test("leaves the indexed title alone without a description or the format", () => {

@@ -62,7 +62,7 @@ export interface MetadataExtractionResult {
  * Bump when extraction or normalization semantics change so existing rows are
  * re-extracted on the next `qmd update`.
  */
-export const METADATA_EXTRACTION_VERSION = 1;
+export const METADATA_EXTRACTION_VERSION = 2;
 
 /** Defensive limits for metadata from untrusted repositories. */
 export const METADATA_LIMITS = {
