@@ -67,6 +67,7 @@ import {
   renameCollection,
   generateEmbeddings,
   getHybridRrfWeights,
+  orderReranked,
   _resetProductionModeForTesting,
   hybridQuery,
   structuredSearch,
@@ -3812,6 +3813,31 @@ describe("Collection-scoped keyword search", () => {
       const results = searchFTS(counting, "zebra", 5, scope);
       expect(ftsQueries).toBe(1);
       expect(results.map(r => r.filepath)).toEqual(perCollection.map(r => r.filepath));
+    } finally {
+      await cleanupTestDb(store);
+    }
+  });
+
+  test("orderReranked puts the reranker's choice first and breaks ties by fused rank", () => {
+    const fused = new Map([["a", 1], ["b", 2], ["c", 3]]);
+    const input = [{ file: "c", score: 0.5 }, { file: "a", score: 0.1 }, { file: "b", score: 0.5 }];
+    expect(orderReranked(input, fused).map(r => r.file)).toEqual(["b", "c", "a"]);
+    expect(input.map(r => r.file)).toEqual(["c", "a", "b"]);
+  });
+
+  test("structuredSearch lets the reranker move a lower-fused match into first place", async () => {
+    const store = await createTestStore();
+    try {
+      await insertTestDocument(store.db, "docs", { name: "strong", title: "Quokka", body: "# Quokka\n\nquokka quokka quokka habitat." });
+      await insertTestDocument(store.db, "docs", { name: "weak", title: "Island notes", body: "# Island notes\n\nA quokka was seen once." });
+      store.rerank = async (_query, documents) =>
+        documents.map(d => ({ file: d.file, score: d.file.endsWith("weak.md") ? 0.9 : 0.1 })).sort((a, b) => b.score - a.score);
+
+      const results = await structuredSearch(store, [{ type: "lex", query: "quokka" }], { limit: 5, minScore: 0 });
+      // Under the old position blend the fused #1 kept first place
+      // (0.75 * 1 + 0.25 * 0.1 = 0.775 beats 0.75 * 0.5 + 0.25 * 0.9 = 0.6).
+      expect(results.map(r => r.displayPath)).toEqual(["docs/test/weak.md", "docs/test/strong.md"]);
+      expect(results[0]!.score).toBeCloseTo(0.9);
     } finally {
       await cleanupTestDb(store);
     }

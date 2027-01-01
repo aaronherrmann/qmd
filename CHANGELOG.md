@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `query` orders reranked candidates by reranker score, with the RRF rank breaking ties, instead of blending in the RRF position. The blend kept the fused #1 in first place whatever the reranker said. Result scores are now reranker scores, so a `--min-score` tuned for the old blend may need adjusting.
+
 ### Fixed
 
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
