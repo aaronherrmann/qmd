@@ -7118,6 +7118,18 @@ export type RankedListMeta = {
  * so a lex expansion inserted before original vector search cannot steal the
  * original vector boost.
  */
+/**
+ * Final order after reranking. Fusion decides which documents reach the
+ * reranker; the reranker's score decides their order, and the fused rank only
+ * breaks ties. Blending in the fused position used to give rank 1 at least
+ * 0.75 and rank 2 at most 0.625, so the reranker could never move a document
+ * into first place, even when retrieval had ranked it second.
+ */
+export function orderReranked<T extends { file: string; score: number }>(results: T[], rrfRankMap: Map<string, number>): T[] {
+  const rank = (file: string) => rrfRankMap.get(file) ?? Number.MAX_SAFE_INTEGER;
+  return [...results].sort((a, b) => b.score - a.score || rank(a.file) - rank(b.file));
+}
+
 export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] {
   return rankedListMeta.map(meta => meta.queryType === "original" ? 2.0 : 1.0);
 }
@@ -7132,7 +7144,7 @@ export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] 
  * 4. RRF fusion → slice to candidateLimit
  * 5. chunkDocument() + keyword-best-chunk selection
  * 6. rerank on chunks (NOT full bodies — O(tokens) trap)
- * 7. Position-aware score blending (RRF rank × reranker score)
+ * 7. Order by reranker score, fused rank breaking ties
  * 8. Dedup by file, filter by minScore, slice to limit
  */
 export async function hybridQuery(
@@ -7385,8 +7397,7 @@ export async function hybridQuery(
   signal?.throwIfAborted();
   hooks?.onRerankDone?.(Date.now() - rerankStart);
 
-  // Step 7: Blend RRF position score with reranker score
-  // Position-aware weights: top retrieval results get more protection from reranker disagreement
+  // Step 7: Order by reranker score; fused retrieval rank only breaks ties (see orderReranked)
   const candidateMap = new Map(candidates.map(c => [c.file, {
     displayPath: c.displayPath, title: c.title, body: c.body,
   }]));
@@ -7394,12 +7405,9 @@ export async function hybridQuery(
 
   const blended = reranked.map(r => {
     const rrfRank = rrfRankMap.get(r.file) || candidateLimit;
-    let rrfWeight: number;
-    if (rrfRank <= 3) rrfWeight = 0.75;
-    else if (rrfRank <= 10) rrfWeight = 0.60;
-    else rrfWeight = 0.40;
     const rrfScore = 1 / rrfRank;
-    const blendedScore = rrfWeight * rrfScore + (1 - rrfWeight) * r.score;
+    const rrfWeight = 0;
+    const blendedScore = r.score;
 
     const candidate = candidateMap.get(r.file);
     const chunkInfo = docChunkMap.get(r.file);
@@ -7435,11 +7443,12 @@ export async function hybridQuery(
       docid: docidMap.get(r.file) || "",
       ...(explainData ? { explain: explainData } : {}),
     };
-  }).sort((a, b) => b.score - a.score);
+  });
+  const ordered = orderReranked(blended, rrfRankMap);
 
   // Step 8: Dedup by file (safety net — prevents duplicate output)
   const seenFiles = new Set<string>();
-  const finalResults = blended
+  const finalResults = ordered
     .filter(r => {
       if (seenFiles.has(r.file)) return false;
       seenFiles.add(r.file);
@@ -7796,7 +7805,7 @@ export async function structuredSearch(
   signal?.throwIfAborted();
   hooks?.onRerankDone?.(Date.now() - rerankStart2);
 
-  // Step 6: Blend RRF position score with reranker score
+  // Step 6: Order by reranker score; fused retrieval rank only breaks ties (see orderReranked)
   const candidateMap = new Map(candidates.map(c => [c.file, {
     displayPath: c.displayPath, title: c.title, body: c.body,
   }]));
@@ -7804,12 +7813,9 @@ export async function structuredSearch(
 
   const blended = reranked.map(r => {
     const rrfRank = rrfRankMap.get(r.file) || candidateLimit;
-    let rrfWeight: number;
-    if (rrfRank <= 3) rrfWeight = 0.75;
-    else if (rrfRank <= 10) rrfWeight = 0.60;
-    else rrfWeight = 0.40;
     const rrfScore = 1 / rrfRank;
-    const blendedScore = rrfWeight * rrfScore + (1 - rrfWeight) * r.score;
+    const rrfWeight = 0;
+    const blendedScore = r.score;
 
     const candidate = candidateMap.get(r.file);
     const chunkInfo = docChunkMap.get(r.file);
@@ -7845,11 +7851,12 @@ export async function structuredSearch(
       docid: docidMap.get(r.file) || "",
       ...(explainData ? { explain: explainData } : {}),
     };
-  }).sort((a, b) => b.score - a.score);
+  });
+  const ordered = orderReranked(blended, rrfRankMap);
 
   // Step 7: Dedup by file
   const seenFiles = new Set<string>();
-  const finalResults = blended
+  const finalResults = ordered
     .filter(r => {
       if (seenFiles.has(r.file)) return false;
       seenFiles.add(r.file);

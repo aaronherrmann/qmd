@@ -539,10 +539,8 @@ The SDK requires explicit `dbPath` — no defaults are assumed. This makes it sa
                                       │
                                       ▼
                           ┌───────────────────────┐
-                          │  Position-Aware Blend │
-                          │  Top 1-3:  75% RRF    │
-                          │  Top 4-10: 60% RRF    │
-                          │  Top 11+:  40% RRF    │
+                          │  Order by reranker    │
+                          │  RRF rank breaks ties │
                           └───────────────────────┘
 ```
 
@@ -558,7 +556,7 @@ The SDK requires explicit `dbPath` — no defaults are assumed. This makes it sa
 
 ### Fusion Strategy
 
-The `query` command uses **Reciprocal Rank Fusion (RRF)** with position-aware blending:
+The `query` command uses **Reciprocal Rank Fusion (RRF)** to pick candidates and the reranker to order them:
 
 1. **Query Expansion**: Original query (×2 for weighting) + 1 LLM variation
 2. **Parallel Retrieval**: Each query searches both FTS and vector indexes
@@ -566,12 +564,9 @@ The `query` command uses **Reciprocal Rank Fusion (RRF)** with position-aware bl
 4. **Top-Rank Bonus**: Documents ranking #1 in any list get +0.05, #2-3 get +0.02
 5. **Top-K Selection**: Take top 30 candidates for reranking
 6. **Re-ranking**: LLM scores each document (yes/no with logprobs confidence)
-7. **Position-Aware Blending**:
-   - RRF rank 1-3: 75% retrieval, 25% reranker (preserves exact matches)
-   - RRF rank 4-10: 60% retrieval, 40% reranker
-   - RRF rank 11+: 40% retrieval, 60% reranker (trust reranker more)
+7. **Final order**: Candidates are sorted by reranker score; the RRF rank only breaks ties. The result score is the reranker score.
 
-**Why this approach**: Pure RRF can dilute exact matches when expanded queries don't match. The top-rank bonus preserves documents that score #1 for the original query. Position-aware blending prevents the reranker from destroying high-confidence retrieval results.
+**Why this approach**: Pure RRF can dilute exact matches when expanded queries don't match. The top-rank bonus keeps documents that score #1 for the original query among the candidates. The final order used to blend the RRF position back in (75% retrieval for ranks 1-3), which meant the reranker could never move a document into first place: on a test set of 99 questions, it preferred the right document over the one ranked first in 24 of 25 such misses and fixed none of them. With the reranker deciding, exact names and IDs still rank first.
 
 ### Score Interpretation
 
