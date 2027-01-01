@@ -249,6 +249,8 @@ export interface SearchOptions {
   queries?: ExpandedQuery[];
   /** Domain intent hint — steers reranking and snippet/chunk selection */
   intent?: string;
+  /** Add LLM rewrites of `query` to the search (default: true). `queries` are never rewritten. */
+  expand?: boolean;
   /** Rerank results using LLM (default: true) */
   rerank?: boolean;
   /** Filter to a specific collection */
@@ -801,6 +803,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
         explain: opts.explain,
         intent: opts.intent,
         candidateLimit: opts.candidateLimit,
+        skipExpand: opts.expand === false,
         skipRerank,
         chunkStrategy: opts.chunkStrategy,
       });

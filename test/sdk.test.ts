@@ -604,6 +604,17 @@ describe("search (unified API)", () => {
     await expect(store.search({} as SearchOptions)).rejects.toThrow("requires either 'query' or 'queries'");
   });
 
+  test("search() with expand:false never calls the rewriting model", async () => {
+    const original = store.internal.expandQuery;
+    store.internal.expandQuery = async () => { throw new Error("expandQuery was called"); };
+    try {
+      const results = await store.search({ query: "authentication", rerank: false, expand: false });
+      expect(results.length).toBeGreaterThan(0);
+    } finally {
+      store.internal.expandQuery = original;
+    }
+  });
+
   test("search() with pre-expanded queries and rerank:false", async () => {
     const results = await store.search({
       queries: [

@@ -4,6 +4,7 @@
 
 ### Added
 
+- `--no-expand` makes `qmd query` and `qmd vsearch` search only the query as written, skipping the LLM rewrites and the model call they need. The SDK and the MCP `query` tool take `expand: false`.
 - `qmd collection add --okf` and `qmd collection format <name> okf|none` set a collection's document format without editing `index.yml`. Folders whose root `index.md` sets `okf_version` are recognized when added.
 - Collections can declare `format: okf` to index Open Knowledge Format bundles. Top-level OKF fields such as `type`, `tags`, `status` and `verified` become filterable metadata without a `qmd.metadata` block, and documents take their title from the frontmatter instead of the first heading. A `description` is indexed and embedded with the title. After a format change, or the first `qmd update` with this version, `qmd embed` refreshes the affected embeddings. Collections without `format` are unchanged.
 - Search ranks documents in `format: okf` collections by trust as well as relevance: deprecated, draft and stale concepts and `index.md`/`log.md` files rank lower, and verified ones win near-ties. The trust tier is filterable as `verified.tier`.

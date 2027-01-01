@@ -316,8 +316,8 @@ const results3 = await store.search({
   collections: ["docs", "notes"],
 })
 
-// Skip reranking for faster results
-const fast = await store.search({ query: "auth", rerank: false })
+// Skip reranking, query rewriting, or both for faster results
+const fast = await store.search({ query: "auth", rerank: false, expand: false })
 
 // Metadata filter — every returned result satisfies it (also available on
 // searchLex() and searchVector()); results expose indexed metadata via
@@ -1012,6 +1012,7 @@ and `deep-search` (→ `query`).
 --filter <json>    # Metadata filter (recursive JSON AST; see Metadata Filtering)
 --index <name>     # Use named index
 --intent "<text>"  # Disambiguation context (e.g. "web page load times")
+--no-expand        # Search only the query as written, without LLM rewrites (query, vsearch; faster)
 --no-rerank        # Skip LLM reranking (RRF scores only; faster on CPU)
 -C, --candidate-limit <n>  # Max candidates to rerank (default: 40)
 --full-path        # Emit on-disk filesystem paths instead of qmd:// URIs
