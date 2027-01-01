@@ -1,0 +1,18 @@
+{
+  "description": "Ranking questions over the OKF sample bundles (github.com/open-knowledge-format/open-knowledge-format, bundles/ at dfef2d1). Expected answers were written before any trust ranking existed.",
+  "version": 1,
+  "queries": [
+    { "id": "margin-current", "kind": "deprecated-trap", "question": "What is our gross margin metric?", "query": "gross margin", "first": ["acme_retail/metrics/gross-margin.md"], "above": [["acme_retail/metrics/gross-margin.md", "acme_retail/metrics/gross-margin-legacy.md"]] },
+    { "id": "margin-definition", "kind": "deprecated-trap", "question": "How is gross margin defined?", "query": "gross margin definition", "first": ["acme_retail/metrics/gross-margin.md"], "above": [["acme_retail/metrics/gross-margin.md", "acme_retail/metrics/gross-margin-legacy.md"]] },
+    { "id": "margin-product-cost", "kind": "deprecated-trap", "question": "Does gross margin include only product cost?", "query": "gross margin product cost", "first": ["acme_retail/metrics/gross-margin.md", "acme_retail/policies/margin-standard.md"], "above": [["acme_retail/metrics/gross-margin.md", "acme_retail/metrics/gross-margin-legacy.md"], ["acme_retail/policies/margin-standard.md", "acme_retail/metrics/gross-margin-legacy.md"]] },
+    { "id": "cogs-fees", "kind": "deprecated-trap", "question": "Which shipping and payment fees count toward margin?", "query": "margin shipping payment fees", "first": ["acme_retail/metrics/gross-margin.md", "acme_retail/policies/margin-standard.md"], "above": [["acme_retail/metrics/gross-margin.md", "acme_retail/metrics/gross-margin-legacy.md"]] },
+    { "id": "so-posts", "kind": "deprecated-trap", "question": "Which table holds Stack Overflow posts?", "query": "stack overflow posts", "first": ["stackoverflow/tables/posts_questions.md", "stackoverflow/tables/posts_answers.md"], "above": [["stackoverflow/tables/posts_questions.md", "stackoverflow/tables/stackoverflow_posts.md"], ["stackoverflow/tables/posts_answers.md", "stackoverflow/tables/stackoverflow_posts.md"]] },
+    { "id": "so-post-scores", "kind": "deprecated-trap", "question": "Where do I find the score and creation date of a post?", "query": "posts score creation_date", "first": ["stackoverflow/tables/posts_questions.md", "stackoverflow/tables/posts_answers.md"], "above": [["stackoverflow/tables/posts_questions.md", "stackoverflow/tables/stackoverflow_posts.md"], ["stackoverflow/tables/posts_answers.md", "stackoverflow/tables/stackoverflow_posts.md"]] },
+    { "id": "legacy-margin", "kind": "wants-deprecated", "question": "What was the legacy gross margin definition?", "query": "legacy gross margin", "first": ["acme_retail/metrics/gross-margin-legacy.md"], "above": [] },
+    { "id": "deprecated-posts", "kind": "wants-deprecated", "question": "Which Stack Overflow posts table is deprecated?", "query": "deprecated posts table", "first": ["stackoverflow/tables/stackoverflow_posts.md"], "above": [] },
+    { "id": "revenue", "kind": "control", "question": "What is our revenue metric?", "query": "revenue", "first": ["acme_retail/metrics/revenue.md"], "above": [] },
+    { "id": "revenue-policy", "kind": "control", "question": "What is the revenue recognition policy?", "query": "revenue recognition policy", "first": ["acme_retail/policies/revenue-recognition.md"], "above": [] },
+    { "id": "bitcoin-inputs", "kind": "control", "question": "Which table lists Bitcoin transaction inputs?", "query": "bitcoin transaction inputs", "first": ["crypto_bitcoin/tables/inputs.md"], "above": [] },
+    { "id": "ga4-purchasers", "kind": "control", "question": "How do I count users who completed a purchase?", "query": "purchasers", "first": ["ga4/references/metrics/purchasers.md"], "above": [] }
+  ]
+}

@@ -81,12 +81,14 @@ import type {
   CollectionConfig,
   ContextMap,
 } from "./collections.js";
-import { METADATA_EXTRACTION_VERSION, type DocumentMetadata } from "./metadata.js";
+import { extractOkfIndexTitle, extractOkfTitle, METADATA_EXTRACTION_VERSION, type DocumentMetadata, type MetadataExtractionResult } from "./metadata.js";
+import { okfRankingFactor, parseCollectionFormat, type CollectionFormat } from "./okf.js";
 import { copyCommandProcessorSpec, snapshotProcessor, type DocumentProcessor } from "./processors.js";
 import { initializeProcessorSchema, requireProcessor, reindexProcessedFiles, removeProcessorState, renameProcessorState } from "./processor-store.js";
 import { compileMetadataFilter, type MetadataFilter } from "./metadata-filter.js";
 import {
   initializeMetadataSchema,
+  isDocumentMetadataCurrent,
   syncDocumentMetadata,
   countDocumentsPendingMetadata,
   getMetadataByFilepath,
@@ -1161,9 +1163,10 @@ type FtsRefreshId = { id: number };
  */
 function refreshFtsRowsFromDocuments(db: Database, ...idSets: readonly FtsRefreshId[][]): void {
   const selectDoc = db.prepare(`
-    SELECT d.collection AS collection, d.path AS path, d.title AS title, content.doc AS body
+    SELECT d.collection AS collection, d.path AS path, d.title AS title, content.doc AS body, df.format AS format
     FROM documents d
     JOIN content ON content.hash = d.hash
+    LEFT JOIN document_formats df ON df.document_id = d.id
     WHERE d.id = ? AND d.active = 1
   `);
   const deleteRow = db.prepare(`DELETE FROM documents_fts WHERE rowid = ?`);
@@ -1174,12 +1177,12 @@ function refreshFtsRowsFromDocuments(db: Database, ...idSets: readonly FtsRefres
       deleteRow.run(id);
       // One document at a time: bodies are large and independently capped, so
       // a corpus-wide change set never builds one huge JS array here.
-      const doc = selectDoc.get(id) as { collection: string; path: string; title: string; body: string } | undefined;
+      const doc = selectDoc.get(id) as { collection: string; path: string; title: string; body: string; format: string | null } | undefined;
       if (!doc) continue;
       insertRow.run(
         id,
         normalizeCjkForFTS(`${doc.collection}/${doc.path}`),
-        normalizeCjkForFTS(doc.title),
+        normalizeCjkForFTS(indexedTitleFor(doc.title, doc.body, doc.path, doc.format)),
         normalizeCjkForFTS(doc.body)
       );
     }
@@ -1246,7 +1249,7 @@ function rebuildFTSForCjkNormalization(db: Database): void {
       )
     `);
 
-    type FtsRow = { id: number; collection: string; path: string; title: string; body: string; hash: string };
+    type FtsRow = { id: number; collection: string; path: string; title: string; body: string; hash: string; format: string | null };
 
     const insert = db.prepare(`INSERT INTO ${quotedRebuildTable}(rowid, filepath, title, body) VALUES (?, ?, ?, ?)`);
     const insertSnapshot = db.prepare(`INSERT INTO ${quotedSnapshotTable}(id, hash, filepath, title) VALUES (?, ?, ?, ?)`);
@@ -1261,7 +1264,7 @@ function rebuildFTSForCjkNormalization(db: Database): void {
         insert.run(
           row.id,
           normalizeCjkForFTS(filepath),
-          normalizeCjkForFTS(row.title),
+          normalizeCjkForFTS(indexedTitleFor(row.title, row.body, row.path, row.format)),
           normalizeCjkForFTS(row.body)
         );
         insertSnapshot.run(row.id, row.hash, filepath, row.title);
@@ -1272,9 +1275,10 @@ function rebuildFTSForCjkNormalization(db: Database): void {
     // transaction. Holding a better-sqlite3 iterator open while beginning a
     // transaction on the same connection raises "database is busy".
     const selectBatch = db.prepare(`
-      SELECT d.id, d.hash, d.collection, d.path, d.title, content.doc as body
+      SELECT d.id, d.hash, d.collection, d.path, d.title, content.doc as body, df.format
       FROM documents d
       JOIN content ON content.hash = d.hash
+      LEFT JOIN document_formats df ON df.document_id = d.id
       WHERE d.active = 1
         AND d.id > ?
       ORDER BY d.id
@@ -1456,6 +1460,8 @@ function initializeDatabase(db: Database): void {
     )
   `);
 
+  initializeCollectionFormats(db);
+
   // Store config — key-value metadata (e.g. config_hash for sync optimization)
   db.exec(`
     CREATE TABLE IF NOT EXISTS store_config (
@@ -1508,8 +1514,10 @@ type StoreCollectionRow = {
 
 function rowToNamedCollection(row: StoreCollectionRow, db: Database): NamedCollection {
   const spec = db.prepare("SELECT spec FROM processor_specs WHERE collection = ?").get(row.name) as { spec: string } | undefined;
+  const format = getCollectionFormat(db, row.name);
   return {
     name: row.name,
+    ...(format ? { format } : {}),
     ...(spec ? { processor: copyCommandProcessorSpec(JSON.parse(spec.spec)) } : {}),
     path: row.path,
     pattern: row.pattern,
@@ -1518,6 +1526,31 @@ function rowToNamedCollection(row: StoreCollectionRow, db: Database): NamedColle
     ...(row.update_command ? { update: row.update_command } : {}),
     ...(row.context ? { context: JSON.parse(row.context) as ContextMap } : {}),
   };
+}
+
+/**
+ * Document format per collection, kept beside store_collections so existing
+ * indexes need no column migration.
+ */
+function initializeCollectionFormats(db: Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS collection_formats (
+      collection TEXT PRIMARY KEY,
+      format TEXT NOT NULL
+    )
+  `);
+}
+
+function getCollectionFormat(db: Database, name: string): CollectionFormat | undefined {
+  const row = db.prepare("SELECT format FROM collection_formats WHERE collection = ?").get(name) as { format: string } | null | undefined;
+  return parseCollectionFormat(row?.format, name);
+}
+
+function setCollectionFormat(db: Database, name: string, format: CollectionFormat | undefined): void {
+  if (format) {
+    db.prepare(`INSERT INTO collection_formats(collection, format) VALUES (?, ?)
+      ON CONFLICT(collection) DO UPDATE SET format = excluded.format`).run(name, format);
+  } else db.prepare("DELETE FROM collection_formats WHERE collection = ?").run(name);
 }
 
 export function getStoreCollections(db: Database): NamedCollection[] {
@@ -1560,6 +1593,7 @@ export function getStoreContexts(db: Database): Array<{ collection: string; path
 
 export function upsertStoreCollection(db: Database, name: string, collection: Omit<Collection, 'pattern'> & { pattern?: string }): void {
   const spec = collection.processor === undefined ? undefined : copyCommandProcessorSpec(collection.processor);
+  setCollectionFormat(db, name, parseCollectionFormat(collection.format, name));
   if (spec) {
     db.prepare(`INSERT INTO processor_specs(collection, spec) VALUES (?, ?)
       ON CONFLICT(collection) DO UPDATE SET spec = excluded.spec`).run(name, JSON.stringify(spec));
@@ -1587,6 +1621,7 @@ export function upsertStoreCollection(db: Database, name: string, collection: Om
 
 export function deleteStoreCollection(db: Database, name: string): boolean {
   const result = db.prepare(`DELETE FROM store_collections WHERE name = ?`).run(name);
+  setCollectionFormat(db, name, undefined);
   return result.changes > 0;
 }
 
@@ -1598,6 +1633,8 @@ export function renameStoreCollection(db: Database, oldName: string, newName: st
   }
 
   const result = db.prepare(`UPDATE store_collections SET name = ? WHERE name = ?`).run(newName, oldName);
+  setCollectionFormat(db, newName, getCollectionFormat(db, oldName));
+  setCollectionFormat(db, oldName, undefined);
   return result.changes > 0;
 }
 
@@ -1665,6 +1702,7 @@ export function invalidateConfigHash(db: Database): void {
 export function syncConfigToDb(db: Database, config: CollectionConfig): void {
   // Config sync is also used on externally seeded databases before Store opens.
   initializeProcessorSchema(db);
+  initializeCollectionFormats(db);
   const configJson = JSON.stringify(config);
   const hash = createHash('sha256').update(configJson).digest('hex');
 
@@ -1696,7 +1734,7 @@ export function syncConfigToDb(db: Database, config: CollectionConfig): void {
     const dbCollections = db.prepare(`SELECT name FROM store_collections`).all() as { name: string }[];
     for (const row of dbCollections) {
       if (!configNames.has(row.name)) {
-        db.prepare(`DELETE FROM store_collections WHERE name = ?`).run(row.name);
+        deleteStoreCollection(db, row.name);
       }
     }
 
@@ -1884,11 +1922,11 @@ type FileSyncStateRow = {
   size: number;
   content_hash: string;
   document_id: number;
-  /** 1 when the document has a metadata extraction at the current version. */
+  /** 1 when the document has a metadata extraction at the current version and collection format. */
   metadata_current: number;
 };
 
-function getFileSyncStateMap(db: Database, collectionName: string): Map<string, FileSyncStateRow> {
+function getFileSyncStateMap(db: Database, collectionName: string, format?: CollectionFormat): Map<string, FileSyncStateRow> {
   try {
     // A row is trusted only while its document is still the active row for
     // this collection, path and content. Removing a collection, or renaming it
@@ -1896,10 +1934,11 @@ function getFileSyncStateMap(db: Database, collectionName: string): Map<string, 
     // active document as unchanged. A distrusted row is rewritten on reindex.
     const stmt = db.prepare(`
       SELECT s.relative_path, s.mtime_ms, s.size, s.content_hash, s.document_id,
-        COALESCE(dm.extraction_version = ?, 0) AS metadata_current
+        COALESCE(dm.extraction_version = ? AND df.format IS ?, 0) AS metadata_current
       FROM file_sync_state s
       JOIN documents d ON d.id = s.document_id
       LEFT JOIN document_metadata dm ON dm.document_id = s.document_id
+      LEFT JOIN document_formats df ON df.document_id = s.document_id
       WHERE s.collection = ?
         AND d.active = 1
         AND d.collection = s.collection
@@ -1908,7 +1947,7 @@ function getFileSyncStateMap(db: Database, collectionName: string): Map<string, 
     `);
     const map = new Map<string, FileSyncStateRow>();
     // Large-result query: use iterate() to stream rows instead of .all() materializing at once
-    for (const r of stmt.iterate(METADATA_EXTRACTION_VERSION, collectionName) as IterableIterator<FileSyncStateRow>) {
+    for (const r of stmt.iterate(METADATA_EXTRACTION_VERSION, format ?? null, collectionName) as IterableIterator<FileSyncStateRow>) {
       map.set(r.relative_path, r);
     }
     return map;
@@ -2201,6 +2240,7 @@ async function reindexCollectionIn(
   }
 ): Promise<ReindexResult> {
   const db = store.db;
+  const format = getStoreCollection(db, collectionName)?.format;
   const now = new Date().toISOString();
   const excludeDirs = ["node_modules", ".git", ".cache", "vendor", "dist", "build"];
 
@@ -2247,7 +2287,7 @@ async function reindexCollectionIn(
     // processor's own call chain carries the context; independent callers queue.
     const processor = options.processor;
     return await processorCallContext.run(db, () =>
-      reindexProcessedFiles(db, batch, collectionPath, collectionName, files.map(normalizePathSeparators), processor, options)
+      reindexProcessedFiles(db, batch, collectionPath, collectionName, files.map(normalizePathSeparators), processor, { ...options, format })
     );
   }
 
@@ -2258,7 +2298,7 @@ async function reindexCollectionIn(
   const livePaths = new Set(files.map(f => normalizePathSeparators(f)));
 
   // Load file_sync_state for this collection (mtime+size fast-path)
-  const syncStateMap = getFileSyncStateMap(db, collectionName);
+  const syncStateMap = getFileSyncStateMap(db, collectionName, format);
 
   for (const relativeFile of files) {
     batch.next();
@@ -2307,7 +2347,7 @@ async function reindexCollectionIn(
     const cached = syncStateMap.get(path);
     // Missing or stale metadata (an index from before the metadata schema, or
     // an extraction-version bump) needs the content, so such a file is read and
-    // re-extracted through the hash-match branch below.
+    // re-extracted below, along with one whose collection changed format.
     if (cached && cached.mtime_ms === Math.floor(mtimeMs) && cached.size === size && cached.metadata_current) {
       unchanged++;
       processed++;
@@ -2343,24 +2383,17 @@ async function reindexCollectionIn(
     const hash = hashContentSync(content);
 
     // Hash matches cached sync state but mtime differed (clock skew, backup restore) — only update mtime cache
-    if (cached && cached.content_hash === hash) {
+    // Stale metadata continues to the full path, which also refreshes the title.
+    if (cached && cached.content_hash === hash && cached.metadata_current) {
       // Update sync state mtime/size only
       upsertFileSyncState(db, collectionName, path, syncMtimeMs, size, hash, cached.document_id);
       unchanged++;
       processed++;
-      // Keep content in memory for metadata sync if needed? For speed, skip metadata sync on hash-match fast-path.
-      // Existing behavior for hash-same was to still do metadata backfill; we preserve it by loading documentId from cache.
-      // However we already have content here, so do metadata backfill for hash-match case.
-      const existingForMeta = findOrMigrateLegacyDocument(db, collectionName, path, livePaths);
-      if (existingForMeta) {
-        const extraction = syncDocumentMetadata(db, existingForMeta.id, content, path, { onlyIfStale: true });
-        if (extraction?.error) metadataErrors++;
-      }
       options?.onProgress?.({ file: relativeFile, current: processed, total });
       continue;
     }
 
-    const title = extractTitle(content, relativeFile);
+    const title = extractDocumentTitle(content, relativeFile, format);
     const existing = findOrMigrateLegacyDocument(db, collectionName, path, livePaths);
 
     let documentId: number;
@@ -2393,8 +2426,8 @@ async function reindexCollectionIn(
     upsertFileSyncState(db, collectionName, path, syncMtimeMs, size, hash, documentId);
 
     // Metadata extraction
-    const extraction = syncDocumentMetadata(db, documentId, content, path,
-      contentChanged ? undefined : { onlyIfStale: true });
+    const extraction = syncIndexedDocument(db, documentId, content, path,
+      { onlyIfStale: !contentChanged, format, existed: !!existing, contentChanged });
     if (extraction?.error) metadataErrors++;
 
     processed++;
@@ -2923,7 +2956,7 @@ async function embedWithIndexLockHeld(
       for (const doc of batchDocs) {
         if (!doc.body.trim()) continue;
 
-        const title = extractTitle(doc.body, doc.path);
+        const title = extractIndexedTitle(db, doc.hash, doc.body, doc.path);
         const chunks = await chunkDocumentByTokensWithLlm(
           llm,
           doc.body,
@@ -3524,7 +3557,7 @@ export async function maybeAdoptLegacyEmbeddingFingerprint(store: Store, model: 
   }
 
   const expectedHashSeq = `${sample.hash}_${sample.seq}`;
-  const title = extractTitle(sample.body, sample.path);
+  const title = extractIndexedTitle(db, sample.hash, sample.body, sample.path);
   const llm = getLlm(store);
 
   return await withLLMSessionForLlm(llm, async (session) => {
@@ -4010,6 +4043,36 @@ export function extractTitle(content: string, filename: string): string {
   return filename.replace(/\.[^.]+$/, "").split("/").pop() || filename;
 }
 
+/**
+ * Title written to the FTS title column and embedded with each chunk. For an
+ * OKF document it adds the frontmatter `description`; results still show the
+ * stored title.
+ */
+export function indexedTitleFor(title: string, content: string, filename: string, format: string | null | undefined): string {
+  return format === "okf" ? extractOkfIndexTitle(content, filename, title) : title;
+}
+
+/** Title of a document in a collection with the given format. */
+export function extractDocumentTitle(content: string, filename: string, format?: CollectionFormat): string {
+  return (format === "okf" ? extractOkfTitle(content, filename) : null) ?? extractTitle(content, filename);
+}
+
+/**
+ * Title to embed for stored content. Vectors are keyed by content hash, not by
+ * collection, so the format is the one an active document with this hash was
+ * indexed with.
+ */
+export function extractIndexedTitle(db: Database, hash: string, content: string, filename: string): string {
+  const row = db.prepare(`
+    SELECT df.format FROM documents d
+    JOIN document_formats df ON df.document_id = d.id
+    WHERE d.hash = ? AND d.active = 1
+    LIMIT 1
+  `).get(hash) as { format: string } | null | undefined;
+  const format = parseCollectionFormat(row?.format, filename);
+  return indexedTitleFor(extractDocumentTitle(content, filename, format), content, filename, format);
+}
+
 // =============================================================================
 // Document indexing operations
 // =============================================================================
@@ -4025,11 +4088,12 @@ export function insertContent(db: Database, hash: string, content: string, creat
 
 function rebuildDocumentFTS(db: Database, documentId: number): void {
   const row = db.prepare(`
-    SELECT d.id, d.collection, d.path, d.title, content.doc as body
+    SELECT d.id, d.collection, d.path, d.title, content.doc as body, df.format
     FROM documents d
     JOIN content ON content.hash = d.hash
+    LEFT JOIN document_formats df ON df.document_id = d.id
     WHERE d.id = ? AND d.active = 1
-  `).get(documentId) as { id: number; collection: string; path: string; title: string; body: string } | undefined;
+  `).get(documentId) as { id: number; collection: string; path: string; title: string; body: string; format: string | null } | undefined;
 
   db.prepare(`DELETE FROM documents_fts WHERE rowid = ?`).run(documentId);
   if (!row) return;
@@ -4040,9 +4104,45 @@ function rebuildDocumentFTS(db: Database, documentId: number): void {
   `).run(
     row.id,
     normalizeCjkForFTS(`${row.collection}/${row.path}`),
-    normalizeCjkForFTS(row.title),
+    normalizeCjkForFTS(indexedTitleFor(row.title, row.body, row.path, row.format)),
     normalizeCjkForFTS(row.body)
   );
+}
+
+/** Fingerprint of vectors whose title is out of date. Matches no model, so `qmd embed` replaces them. */
+const STALE_TITLE_FINGERPRINT = "stale-title";
+
+/**
+ * Update a document's metadata, then everything derived from its format. Every
+ * indexing path calls this after writing the document: the FTS row is written
+ * before the format row, and an OKF document's indexed title includes its
+ * `description`, so the FTS row is rewritten here.
+ *
+ * That title is also part of each embedding. Vectors are keyed by content, so
+ * when a format or extraction change alters the title of unchanged content,
+ * they are marked for the next `qmd embed`. Local vectors stay searchable until
+ * then; a remote model's search asks for the re-embed first.
+ */
+export function syncIndexedDocument(
+  db: Database,
+  documentId: number,
+  content: string,
+  path: string,
+  options: { format?: CollectionFormat; existed: boolean; contentChanged: boolean; onlyIfStale?: boolean },
+): MetadataExtractionResult | null {
+  const { format, existed, contentChanged, onlyIfStale } = options;
+  const previousFormat = (db.prepare(`SELECT format FROM document_formats WHERE document_id = ?`)
+    .get(documentId) as { format: string } | null | undefined)?.format;
+  const wasCurrent = isDocumentMetadataCurrent(db, documentId, format);
+  const extraction = syncDocumentMetadata(db, documentId, content, path, { onlyIfStale, format });
+  if (!extraction) return null;
+  if (format === "okf" || existed) rebuildDocumentFTS(db, documentId);
+  if (existed && !contentChanged && !wasCurrent && (format === "okf" || previousFormat === "okf")) {
+    withLazyContentVectorMigration(db, () => db.prepare(
+      `UPDATE content_vectors SET embed_fingerprint = ? WHERE hash = (SELECT hash FROM documents WHERE id = ?)`,
+    ).run(STALE_TITLE_FINGERPRINT, documentId));
+  }
+  return extraction;
 }
 
 /**
@@ -5322,6 +5422,38 @@ function compareFilepaths(a: { filepath: string }, b: { filepath: string }): num
   return a.filepath < b.filepath ? -1 : a.filepath > b.filepath ? 1 : 0;
 }
 
+/**
+ * Candidates to fetch so that ranking adjustments can reorder across the
+ * requested cut. Indexes without a formatted document keep the exact limit.
+ */
+function rankingWindow(db: Database, limit: number): number {
+  return db.prepare(`SELECT 1 FROM document_formats LIMIT 1`).get() ? limit * 3 : limit;
+}
+
+/** Relevance multiplier for one search row; 1 unless its collection declares a format. */
+function rankingFactor(row: { format: string | null; metadata_json: string | null; display_path: string }, query: string, now: number): number {
+  return row.format === "okf" ? okfRankingFactor(parseMetadataJson(row.metadata_json), row.display_path, query, now) : 1;
+}
+
+/**
+ * Apply the same multipliers to reranker scores. Retrieval ranks already carry
+ * them, but the reranker reads only text, so blending its raw score would
+ * lift a deprecated document back above its replacement.
+ */
+function scaleRerankScores(db: Database, reranked: { file: string; score: number }[], query: string): { file: string; score: number }[] {
+  const rows = db.prepare(`
+    SELECT 'qmd://' || d.collection || '/' || d.path AS filepath, d.path AS display_path, df.format, dm.metadata_json
+    FROM document_formats df
+    JOIN documents d ON d.id = df.document_id
+    LEFT JOIN document_metadata dm ON dm.document_id = d.id
+    WHERE d.active = 1 AND 'qmd://' || d.collection || '/' || d.path IN (SELECT value FROM json_each(?))
+  `).all(JSON.stringify(reranked.map(r => r.file))) as { filepath: string; display_path: string; format: string; metadata_json: string | null }[];
+  if (rows.length === 0) return reranked;
+  const now = Date.now();
+  const factors = new Map(rows.map(row => [row.filepath, rankingFactor(row, query, now)]));
+  return reranked.map(r => ({ ...r, score: r.score * (factors.get(r.file) ?? 1) }));
+}
+
 export function searchFTS(db: Database, query: string, limit: number = 20, collectionName?: string | readonly string[], filter?: MetadataFilter): SearchResult[] {
   const names = scopedCollectionNames(collectionName);
 
@@ -5346,13 +5478,14 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   // list returns what a query per collection merged by score would (#775):
   // a large collection can no longer crowd the others out of a window.
   const scoped = Boolean(names || filter);
+  const window = rankingWindow(db, limit);
 
   let sql = `
     WITH fts_matches AS ${scoped ? "MATERIALIZED " : ""}(
       SELECT rowid, bm25(documents_fts, 1.5, 4.0, 1.0) as bm25_score
       FROM documents_fts
       WHERE documents_fts MATCH ?
-      ${scoped ? "" : `ORDER BY bm25_score ASC LIMIT ${limit}`}
+      ${scoped ? "" : `ORDER BY bm25_score ASC LIMIT ${window}`}
     )
     SELECT
       'qmd://' || d.collection || '/' || d.path as filepath,
@@ -5361,11 +5494,13 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
       ${cappedBodySql("content.doc")} as body,
       d.hash,
       fm.bm25_score,
-      dm.metadata_json
+      dm.metadata_json,
+      df.format
     FROM fts_matches fm
     JOIN documents d ON d.id = fm.rowid
     JOIN content ON content.hash = d.hash
     LEFT JOIN document_metadata dm ON dm.document_id = d.id
+    LEFT JOIN document_formats df ON df.document_id = d.id
     WHERE d.active = 1
   `;
 
@@ -5385,9 +5520,13 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   // bm25 lower is better; sort ascending. Ties go to the smaller filepath, so
   // the order the collections were named never decides which equal hit survives.
   sql += ` ORDER BY fm.bm25_score ASC, filepath ASC LIMIT ?`;
-  params.push(limit);
+  params.push(window);
 
-  const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; bm25_score: number; metadata_json: string | null }[];
+  const now = Date.now();
+  const rows = (db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; bm25_score: number; metadata_json: string | null; format: string | null }[])
+    .map(row => ({ ...row, bm25_score: row.bm25_score * rankingFactor(row, query, now) }))
+    .sort((a, b) => a.bm25_score - b.bm25_score || compareFilepaths(a, b))
+    .slice(0, limit);
   return rows.map(row => {
     const collectionName = row.filepath.split('//')[1]?.split('/')[0] || "";
     // Convert bm25 (negative, lower is better) into a stable [0..1) score where higher is better.
@@ -5439,6 +5578,8 @@ interface VecDocumentMatch {
   display_path: string;
   title: string;
   metadata_json: string | null;
+  /** Format of the collection the document was indexed from. */
+  format: string | null;
   distance: number;
 }
 
@@ -5543,7 +5684,8 @@ function vecDocumentResolver(db: Database, filter?: MetadataFilter): (matches: r
       'qmd://' || d.collection || '/' || d.path as filepath,
       d.collection || '/' || d.path as display_path,
       d.title,
-      dm.metadata_json
+      dm.metadata_json,
+      df.format
     FROM json_each(?) j
     JOIN ${VEC_ROWS_TABLE} vr ON vr.id = j.value
     JOIN ${VEC_COLLECTION_IDS_TABLE} ci ON ci.id = vr.collection_id
@@ -5551,6 +5693,7 @@ function vecDocumentResolver(db: Database, filter?: MetadataFilter): (matches: r
     JOIN documents d ON d.hash = vr.hash AND d.collection = ci.name
     JOIN content ON content.hash = d.hash
     LEFT JOIN document_metadata dm ON dm.document_id = d.id
+    LEFT JOIN document_formats df ON df.document_id = d.id
     WHERE d.active = 1${current ? ` AND ${current.sql}` : ""}
   `));
   return (matches) => {
@@ -5634,12 +5777,12 @@ export async function searchVec(db: Database, query: string, model: string, limi
   return db.transaction(() => {
     if (!hasVectorIndex(db)) return [];
     assertRemoteEmbeddingBoundary(db, model, collectionName, filter);
-    return searchVecSnapshot(db, embedding, limit, collectionName, filter);
+    return searchVecSnapshot(db, embedding, query, limit, collectionName, filter);
   })();
 }
 
 /** Synchronous reads only; called inside the post-embedding read transaction. */
-function searchVecSnapshot(db: Database, embedding: number[], limit: number, collectionName?: string | readonly string[], filter?: MetadataFilter): SearchResult[] {
+function searchVecSnapshot(db: Database, embedding: number[], query: string, limit: number, collectionName?: string | readonly string[], filter?: MetadataFilter): SearchResult[] {
   const names = scopedCollectionNames(collectionName);
   let collectionIds: number[] | undefined;
   if (names) {
@@ -5668,11 +5811,18 @@ function searchVecSnapshot(db: Database, embedding: number[], limit: number, col
   // put its whole text on the heap for each result.
   const bodyOf = db.prepare(`SELECT ${cappedBodySql("doc")} AS doc FROM content WHERE hash = ?`);
 
+  const window = rankingWindow(db, limit);
+  const now = Date.now();
   // Each target yields its own nearest `limit` documents (or all it holds), so
-  // merging them by distance gives the scope's exact nearest `limit`. Ties go
+  // merging them by distance gives the scope's exact nearest `limit`. OKF
+  // trust then scales similarity within a wider window. Ties go
   // to the smaller filepath, as in searchFTS.
   return scanTargets
-    .flatMap(target => nearestVecDocuments(scan, resolve, queryVec, limit, target))
+    .flatMap(target => nearestVecDocuments(scan, resolve, queryVec, window, target))
+    .map(row => {
+      const factor = rankingFactor(row, query, now);
+      return factor === 1 ? row : { ...row, distance: 1 - (1 - row.distance) * factor };
+    })
     .sort((a, b) => a.distance - b.distance || compareFilepaths(a, b))
     .slice(0, limit)
     .flatMap((row): SearchResult[] => {
@@ -5940,6 +6090,71 @@ function uniqueExpansions(expansions: ExpandedQuery[]): ExpandedQuery[] {
   });
 }
 
+// Function words that are not already in INTENT_STOP_WORDS. A rewrite that
+// shares only these with the query ("How should an") says nothing about it.
+const EXPANSION_STOP_WORDS = new Set([
+  "been", "being", "could", "had", "its", "most", "much", "must", "one", "should",
+  "than", "their", "then", "there", "these", "they", "those", "use", "used",
+  "using", "was", "way", "were", "while", "whose", "would",
+]);
+
+/** Lowercase words of a text without function words or possessive endings. */
+function expansionTerms(text: string): string[] {
+  return (text.toLowerCase().match(/[\p{L}\p{N}]+(?:['’][\p{L}]+)?/gu) ?? [])
+    .map(t => t.replace(/['’].*$/u, ""))
+    .filter(t => t.length > 1 && !INTENT_STOP_WORDS.has(t) && !EXPANSION_STOP_WORDS.has(t));
+}
+
+/** Same word or a close variant: "auth"/"authentication", "company"/"companies". */
+function isSameTerm(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) < 3) return false;
+  return a.startsWith(b) || b.startsWith(a) || (a.length > 5 && a.slice(0, 5) === b.slice(0, 5));
+}
+
+/** The model got stuck repeating itself: a long text made of few distinct words. */
+function isLooping(text: string): boolean {
+  const words = text.toLowerCase().split(/\s+/).filter(Boolean);
+  return words.length >= 30 && new Set(words).size / words.length < 0.35;
+}
+
+/**
+ * Drop rewrites that can only add noise (#909). Each rewrite adds a ranked list
+ * to the fusion, and a keyword list for "How should an" matches almost any
+ * document, so it pushes real matches down. Dropped are:
+ *
+ * - rewrites that share no content word with the query
+ * - lex lines cut off mid-phrase: the start of a vec line that goes on to
+ *   mention query words the lex line lost ("definition of gross" next to
+ *   "definition of gross margin in business")
+ * - rewrites where the model looped
+ *
+ * The word check is skipped when the query has no content words or is not in
+ * Latin script, where sharing a word is not a usable signal.
+ */
+export function filterExpansions(query: string, expansions: ExpandedQuery[]): ExpandedQuery[] {
+  const queryTerms = expansionTerms(query);
+  const comparable = queryTerms.length > 0 && queryTerms.every(t => /^[\p{Script=Latin}\p{N}]+$/u.test(t));
+  const covered = (text: string): number => {
+    const terms = expansionTerms(text);
+    return queryTerms.filter(q => terms.some(t => isSameTerm(q, t))).length;
+  };
+
+  const cleaned = expansions
+    .map(e => ({ ...e, query: e.query.replace(/<\/?think>/g, "").trim() }))
+    .filter(e => e.query.length > 0 && !isLooping(e.query));
+  if (!comparable) return cleaned;
+
+  const vecLines = cleaned.filter(e => e.type === "vec").map(e => e.query);
+  return cleaned.filter(e => {
+    const own = covered(e.query);
+    if (own === 0) return false;
+    if (e.type !== "lex") return true;
+    const lex = e.query.toLowerCase();
+    return !vecLines.some(vec => vec.toLowerCase().startsWith(lex) && covered(vec) > own);
+  });
+}
+
 export async function expandQuery(query: string, model: string = DEFAULT_QUERY_MODEL, db: Database, llmOverride?: LlamaCpp): Promise<ExpandedQuery[]> {
   // Check cache first — stored as JSON preserving types. Intent is
   // deliberately absent from both the cache key and the generation call:
@@ -5969,10 +6184,10 @@ export async function expandQuery(query: string, model: string = DEFAULT_QUERY_M
   const results = await llm.expandQuery(query);
 
   // Map Queryable[] → ExpandedQuery[] (same shape, decoupled from llm.ts internals).
-  // Filter out entries that duplicate the original query text.
-  const expanded = uniqueExpansions(results
+  // Filter out entries that duplicate the original query text or are noise.
+  const expanded = filterExpansions(query, uniqueExpansions(results
     .filter(r => r.text !== query)
-    .map(r => ({ type: r.type, query: r.text })));
+    .map(r => ({ type: r.type, query: r.text }))));
 
   if (expanded.length > 0) {
     setCachedResult(db, cacheKey, JSON.stringify(expanded));
@@ -6937,6 +7152,18 @@ export type RankedListMeta = {
  * so a lex expansion inserted before original vector search cannot steal the
  * original vector boost.
  */
+/**
+ * Final order after reranking. Fusion decides which documents reach the
+ * reranker; the reranker's score decides their order, and the fused rank only
+ * breaks ties. Blending in the fused position used to give rank 1 at least
+ * 0.75 and rank 2 at most 0.625, so the reranker could never move a document
+ * into first place, even when retrieval had ranked it second.
+ */
+export function orderReranked<T extends { file: string; score: number }>(results: T[], rrfRankMap: Map<string, number>): T[] {
+  const rank = (file: string) => rrfRankMap.get(file) ?? Number.MAX_SAFE_INTEGER;
+  return [...results].sort((a, b) => b.score - a.score || rank(a.file) - rank(b.file));
+}
+
 export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] {
   return rankedListMeta.map(meta => meta.queryType === "original" ? 2.0 : 1.0);
 }
@@ -6951,7 +7178,7 @@ export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] 
  * 4. RRF fusion → slice to candidateLimit
  * 5. chunkDocument() + keyword-best-chunk selection
  * 6. rerank on chunks (NOT full bodies — O(tokens) trap)
- * 7. Position-aware score blending (RRF rank × reranker score)
+ * 7. Order by reranker score, fused rank breaking ties
  * 8. Dedup by file, filter by minScore, slice to limit
  */
 export async function hybridQuery(
@@ -7200,12 +7427,11 @@ export async function hybridQuery(
 
   hooks?.onRerankStart?.(chunksToRerank.length);
   const rerankStart = Date.now();
-  const reranked = await store.rerank(query, chunksToRerank, undefined, intent, signal);
+  const reranked = scaleRerankScores(store.db, await store.rerank(query, chunksToRerank, undefined, intent, signal), query);
   signal?.throwIfAborted();
   hooks?.onRerankDone?.(Date.now() - rerankStart);
 
-  // Step 7: Blend RRF position score with reranker score
-  // Position-aware weights: top retrieval results get more protection from reranker disagreement
+  // Step 7: Order by reranker score; fused retrieval rank only breaks ties (see orderReranked)
   const candidateMap = new Map(candidates.map(c => [c.file, {
     displayPath: c.displayPath, title: c.title, body: c.body,
   }]));
@@ -7213,12 +7439,9 @@ export async function hybridQuery(
 
   const blended = reranked.map(r => {
     const rrfRank = rrfRankMap.get(r.file) || candidateLimit;
-    let rrfWeight: number;
-    if (rrfRank <= 3) rrfWeight = 0.75;
-    else if (rrfRank <= 10) rrfWeight = 0.60;
-    else rrfWeight = 0.40;
     const rrfScore = 1 / rrfRank;
-    const blendedScore = rrfWeight * rrfScore + (1 - rrfWeight) * r.score;
+    const rrfWeight = 0;
+    const blendedScore = r.score;
 
     const candidate = candidateMap.get(r.file);
     const chunkInfo = docChunkMap.get(r.file);
@@ -7254,11 +7477,12 @@ export async function hybridQuery(
       docid: docidMap.get(r.file) || "",
       ...(explainData ? { explain: explainData } : {}),
     };
-  }).sort((a, b) => b.score - a.score);
+  });
+  const ordered = orderReranked(blended, rrfRankMap);
 
   // Step 8: Dedup by file (safety net — prevents duplicate output)
   const seenFiles = new Set<string>();
-  const finalResults = blended
+  const finalResults = ordered
     .filter(r => {
       if (seenFiles.has(r.file)) return false;
       seenFiles.add(r.file);
@@ -7611,11 +7835,11 @@ export async function structuredSearch(
 
   hooks?.onRerankStart?.(chunksToRerank.length);
   const rerankStart2 = Date.now();
-  const reranked = await store.rerank(primaryQuery, chunksToRerank, undefined, intent, signal);
+  const reranked = scaleRerankScores(store.db, await store.rerank(primaryQuery, chunksToRerank, undefined, intent, signal), primaryQuery);
   signal?.throwIfAborted();
   hooks?.onRerankDone?.(Date.now() - rerankStart2);
 
-  // Step 6: Blend RRF position score with reranker score
+  // Step 6: Order by reranker score; fused retrieval rank only breaks ties (see orderReranked)
   const candidateMap = new Map(candidates.map(c => [c.file, {
     displayPath: c.displayPath, title: c.title, body: c.body,
   }]));
@@ -7623,12 +7847,9 @@ export async function structuredSearch(
 
   const blended = reranked.map(r => {
     const rrfRank = rrfRankMap.get(r.file) || candidateLimit;
-    let rrfWeight: number;
-    if (rrfRank <= 3) rrfWeight = 0.75;
-    else if (rrfRank <= 10) rrfWeight = 0.60;
-    else rrfWeight = 0.40;
     const rrfScore = 1 / rrfRank;
-    const blendedScore = rrfWeight * rrfScore + (1 - rrfWeight) * r.score;
+    const rrfWeight = 0;
+    const blendedScore = r.score;
 
     const candidate = candidateMap.get(r.file);
     const chunkInfo = docChunkMap.get(r.file);
@@ -7664,11 +7885,12 @@ export async function structuredSearch(
       docid: docidMap.get(r.file) || "",
       ...(explainData ? { explain: explainData } : {}),
     };
-  }).sort((a, b) => b.score - a.score);
+  });
+  const ordered = orderReranked(blended, rrfRankMap);
 
   // Step 7: Dedup by file
   const seenFiles = new Set<string>();
-  const finalResults = blended
+  const finalResults = ordered
     .filter(r => {
       if (seenFiles.has(r.file)) return false;
       seenFiles.add(r.file);

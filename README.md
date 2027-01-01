@@ -539,10 +539,8 @@ The SDK requires explicit `dbPath` — no defaults are assumed. This makes it sa
                                       │
                                       ▼
                           ┌───────────────────────┐
-                          │  Position-Aware Blend │
-                          │  Top 1-3:  75% RRF    │
-                          │  Top 4-10: 60% RRF    │
-                          │  Top 11+:  40% RRF    │
+                          │  Order by reranker    │
+                          │  RRF rank breaks ties │
                           └───────────────────────┘
 ```
 
@@ -558,7 +556,7 @@ The SDK requires explicit `dbPath` — no defaults are assumed. This makes it sa
 
 ### Fusion Strategy
 
-The `query` command uses **Reciprocal Rank Fusion (RRF)** with position-aware blending:
+The `query` command uses **Reciprocal Rank Fusion (RRF)** to pick candidates and the reranker to order them:
 
 1. **Query Expansion**: Original query (×2 for weighting) + 1 LLM variation
 2. **Parallel Retrieval**: Each query searches both FTS and vector indexes
@@ -566,12 +564,9 @@ The `query` command uses **Reciprocal Rank Fusion (RRF)** with position-aware bl
 4. **Top-Rank Bonus**: Documents ranking #1 in any list get +0.05, #2-3 get +0.02
 5. **Top-K Selection**: Take top 30 candidates for reranking
 6. **Re-ranking**: LLM scores each document (yes/no with logprobs confidence)
-7. **Position-Aware Blending**:
-   - RRF rank 1-3: 75% retrieval, 25% reranker (preserves exact matches)
-   - RRF rank 4-10: 60% retrieval, 40% reranker
-   - RRF rank 11+: 40% retrieval, 60% reranker (trust reranker more)
+7. **Final order**: Candidates are sorted by reranker score; the RRF rank only breaks ties. The result score is the reranker score.
 
-**Why this approach**: Pure RRF can dilute exact matches when expanded queries don't match. The top-rank bonus preserves documents that score #1 for the original query. Position-aware blending prevents the reranker from destroying high-confidence retrieval results.
+**Why this approach**: Pure RRF can dilute exact matches when expanded queries don't match. The top-rank bonus keeps documents that score #1 for the original query among the candidates. The final order used to blend the RRF position back in (75% retrieval for ranks 1-3), which meant the reranker could never move a document into first place: on a test set of 99 questions, it preferred the right document over the one ranked first in 24 of 25 such misses and fixed none of them. With the reranker deciding, exact names and IDs still rank first.
 
 ### Score Interpretation
 
@@ -906,13 +901,14 @@ collections:
 | `collections.<name>.path` | per-collection | Absolute directory to index. |
 | `collections.<name>.pattern` | per-collection | Glob mask. Set via `qmd collection add --mask`. Default `**/*.md`. Comma-separated lists and brace groups (`{a,b}`) are a union of patterns. |
 | `collections.<name>.ignore` | per-collection | Glob patterns excluded from indexing — useful to stop nested collections double-indexing. **YAML-only — no CLI command sets this.** Additive with QMD's built-in exclusions (`node_modules`, `.git`, `.cache`, `vendor`, `dist`, `build`), which you cannot un-ignore. |
+| `collections.<name>.format` | per-collection | Document format whose frontmatter is indexed as metadata. The only value is `okf`; see [Open Knowledge Format](#open-knowledge-format). Set via `qmd collection add --okf` or `qmd collection format`. |
 | `collections.<name>.update` | per-collection | Bash command run before `qmd update` re-indexes this collection. Set via `qmd collection update-cmd`. |
 | `collections.<name>.includeByDefault` | per-collection | Whether unscoped queries search it. Toggle with `qmd collection include`/`exclude`. Default `true`. |
 | `collections.<name>.context` | per-collection | Path-prefix → description map; the most specific (longest) matching prefix wins. Set via `qmd context add`. |
 
 > **Note:** Editing `index.yml` changes which directories and models QMD *uses*,
 > but does not re-index on its own. Run `qmd update` after changing `path`,
-> `pattern`, or `ignore`, and `qmd embed` after changing `models.embed`.
+> `pattern`, `ignore`, or `format`, and `qmd embed` after changing `models.embed`.
 
 #### Automatic update commands
 
@@ -1128,6 +1124,44 @@ Guarantees and limits:
 - Filtered search only considers documents whose metadata has been extracted (run `qmd update` after upgrading; `qmd status` shows the pending count).
 
 JSON output (`--format json`), the SDK, MCP structured results, and the HTTP endpoints include each result's indexed metadata.
+
+### Open Knowledge Format
+
+[OKF](https://github.com/open-knowledge-format/open-knowledge-format) bundles keep their fields at the top level of the frontmatter instead of under `qmd.metadata`. Turn the format on when you add the collection, or later:
+
+```sh
+qmd collection add ~/bundles/analytics --name analytics --okf
+qmd collection format notes okf     # an existing collection
+qmd collection format notes none    # back to plain documents
+```
+
+`--okf` is not needed for a folder whose root `index.md` sets `okf_version`, because `qmd collection add` recognizes it as a bundle. The setting is stored as `format: okf` on the collection in `index.yml`.
+
+Then filter as usual:
+
+```sh
+qmd search "revenue" -c analytics --filter '{"field":"type","operator":"eq","value":"Metric"}'
+```
+
+- Scalar and flat-array fields keep their names (`type`, `tags`, `resource`, `stale_after`, and extension keys). Nested families are flattened to `generated.by`, `generated.at`, `verified.by`, `verified.at`, and `sources.resource`.
+- A concept without `status` is indexed as `status: stable`, the OKF default.
+- `verified.tier` is derived for every concept: `human-reviewed`, `machine-confirmed`, or `unverified`. Only verifications at or after `generated.at` count.
+- `qmd.metadata` wins when both define a key. OKF values that metadata cannot hold are left out, and the document stays searchable and filterable.
+- Files that are not concepts (`index.md`, `log.md`, Markdown without a `type`) are indexed without OKF metadata.
+- The document title is the frontmatter `title`. A concept without one keeps the usual title: its first heading, or the file name. A concept's `description` is indexed and embedded with its title, so keyword search weights it like the title and every chunk carries it; results still show the title alone. Titles are part of each embedding, so after a format change `qmd embed` refreshes them; until then, vector search with a local model uses the old ones.
+
+Every search also ranks OKF documents by trust. Relevance still decides; trust scales it, including the reranker's scores:
+
+| Document | Effect on relevance |
+|----------|---------------------|
+| `status: deprecated` | × 0.75, unless the query asks for retired knowledge with a word such as "legacy" or "deprecated" |
+| `status: draft` | × 0.9 |
+| Past its `stale_after`, or `stale_after` is unreadable | × 0.9 |
+| `human-reviewed` | × 1.05 |
+| `machine-confirmed` | × 1.02 |
+| `index.md` and `log.md` | × 0.5 |
+
+Documents outside `format: okf` collections are not affected.
 
 ### Metadata Discovery
 

@@ -2,8 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- `qmd collection add --okf` and `qmd collection format <name> okf|none` set a collection's document format without editing `index.yml`. Folders whose root `index.md` sets `okf_version` are recognized when added.
+- Collections can declare `format: okf` to index Open Knowledge Format bundles. Top-level OKF fields such as `type`, `tags`, `status` and `verified` become filterable metadata without a `qmd.metadata` block, and documents take their title from the frontmatter instead of the first heading. A `description` is indexed and embedded with the title. After a format change, or the first `qmd update` with this version, `qmd embed` refreshes the affected embeddings. Collections without `format` are unchanged.
+- Search ranks documents in `format: okf` collections by trust as well as relevance: deprecated, draft and stale concepts and `index.md`/`log.md` files rank lower, and verified ones win near-ties. The trust tier is filterable as `verified.tier`.
+
+### Changed
+
+- `query` orders reranked candidates by reranker score, with the RRF rank breaking ties, instead of blending in the RRF position. The blend kept the fused #1 in first place whatever the reranker said. Result scores are now reranker scores, so a `--min-score` tuned for the old blend may need adjusting.
+
 ### Fixed
 
+- Drop query expansions that only add noise to `qmd query` and `qmd vsearch`: rewrites that share no content word with the query, keyword lines cut off mid-phrase ("How should an"), and looping model output (#909). Expansions already in the cache are used as they are until the next `qmd update` clears them.
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
 

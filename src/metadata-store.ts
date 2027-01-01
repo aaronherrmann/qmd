@@ -25,6 +25,7 @@ import {
   type MetadataScalar,
   type MetadataValueType,
 } from "./metadata.js";
+import type { CollectionFormat } from "./okf.js";
 import {
   compileMetadataFilter,
   compileMetadataMatch,
@@ -72,6 +73,17 @@ export function initializeMetadataSchema(db: Database): void {
     )
   `);
 
+  // The collection format each document was last read with; no row means none.
+  // Comparing it with the configured format finds the documents to re-read
+  // after `format` is added to or removed from a collection.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS document_formats (
+      document_id INTEGER PRIMARY KEY,
+      format TEXT NOT NULL,
+      FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+    )
+  `);
+
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_metadata_text_lookup
     ON document_metadata_values(key, text_value, document_id)
@@ -97,7 +109,7 @@ export function initializeMetadataSchema(db: Database): void {
  * Extract and persist metadata for one document, replacing any prior rows.
  *
  * With `onlyIfStale`, extraction is skipped when the document already has a
- * current-version extraction row — the cheap path for unchanged documents
+ * current-version extraction row made with the same `format` — the cheap path for unchanged documents
  * during re-index. Returns the extraction result, or null when skipped.
  */
 export function syncDocumentMetadata(
@@ -105,12 +117,18 @@ export function syncDocumentMetadata(
   documentId: number,
   content: string,
   path: string,
-  options?: { onlyIfStale?: boolean },
+  options?: { onlyIfStale?: boolean; format?: CollectionFormat },
 ): MetadataExtractionResult | null {
-  if (options?.onlyIfStale && isDocumentMetadataCurrent(db, documentId)) return null;
+  if (options?.onlyIfStale && isDocumentMetadataCurrent(db, documentId, options.format)) return null;
 
-  const extraction = extractDocumentMetadata(content, path);
+  const extraction = extractDocumentMetadata(content, path, options?.format);
   replaceDocumentMetadata(db, documentId, extraction);
+  if (options?.format) {
+    db.prepare(`INSERT INTO document_formats (document_id, format) VALUES (?, ?)
+      ON CONFLICT(document_id) DO UPDATE SET format = excluded.format`).run(documentId, options.format);
+  } else {
+    db.prepare(`DELETE FROM document_formats WHERE document_id = ?`).run(documentId);
+  }
   return extraction;
 }
 
@@ -162,10 +180,15 @@ export function replaceDocumentMetadata(db: Database, documentId: number, extrac
   replace();
 }
 
-function isDocumentMetadataCurrent(db: Database, documentId: number): boolean {
-  const row = db.prepare(`SELECT extraction_version FROM document_metadata WHERE document_id = ?`)
-    .get(documentId) as { extraction_version: number } | undefined;
-  return row?.extraction_version === METADATA_EXTRACTION_VERSION;
+/** Whether stored metadata matches the current extraction rules and the collection's format. */
+export function isDocumentMetadataCurrent(db: Database, documentId: number, format?: CollectionFormat): boolean {
+  const row = db.prepare(`
+    SELECT dm.extraction_version, df.format
+    FROM document_metadata dm
+    LEFT JOIN document_formats df ON df.document_id = dm.document_id
+    WHERE dm.document_id = ?
+  `).get(documentId) as { extraction_version: number; format: string | null } | undefined;
+  return row?.extraction_version === METADATA_EXTRACTION_VERSION && row.format === (format ?? null);
 }
 
 // =============================================================================

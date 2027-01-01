@@ -35,6 +35,7 @@ import YAML from "yaml";
 import type { RemoteEmbedOptions } from "./remote-embed.js";
 import type { JevRerankOptions } from "./jev.js";
 import type { CommandProcessorSpec } from "./processors.js";
+import type { CollectionFormat } from "./okf.js";
 
 // ============================================================================
 // Types
@@ -56,6 +57,7 @@ export interface Collection {
   ignore?: string[];         // Glob patterns to exclude (e.g., ["Sessions/**"])
   context?: ContextMap;      // Optional context definitions
   processor?: CommandProcessorSpec; // Optional file-to-Markdown command (CLI trust required)
+  format?: CollectionFormat; // Optional document format whose frontmatter is indexed as metadata
   update?: string;           // Optional bash command to run during qmd update
   includeByDefault?: boolean; // Include in queries by default (default: true)
 }
@@ -894,7 +896,7 @@ export class CollectionConfigScope {
   /** Update a collection's settings. Returns false when it does not exist. */
   updateCollectionSettings(
     name: string,
-    settings: { update?: string | null; includeByDefault?: boolean }
+    settings: { update?: string | null; includeByDefault?: boolean; format?: CollectionFormat | null }
   ): boolean {
     return this.mutateConfig((config) => {
       const collection = config.collections[name];
@@ -915,6 +917,12 @@ export class CollectionConfigScope {
         } else {
           collection.includeByDefault = settings.includeByDefault;
         }
+      }
+
+      if (settings.format === null) {
+        delete collection.format;
+      } else if (settings.format !== undefined) {
+        collection.format = settings.format;
       }
 
       return { value: true, changed: true };
@@ -1394,7 +1402,7 @@ export function getDefaultCollectionNames(): string[] {
 /** Update a collection's settings in the default scope. */
 export function updateCollectionSettings(
   name: string,
-  settings: { update?: string | null; includeByDefault?: boolean }
+  settings: { update?: string | null; includeByDefault?: boolean; format?: CollectionFormat | null }
 ): boolean {
   return defaultScope.updateCollectionSettings(name, settings);
 }

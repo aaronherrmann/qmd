@@ -21,6 +21,7 @@
  */
 
 import YAML from "yaml";
+import { okfMetadataEntries, okfIndexTitle, okfTitle, type CollectionFormat } from "./okf.js";
 
 // =============================================================================
 // Public types
@@ -61,7 +62,7 @@ export interface MetadataExtractionResult {
  * Bump when extraction or normalization semantics change so existing rows are
  * re-extracted on the next `qmd update`.
  */
-export const METADATA_EXTRACTION_VERSION = 1;
+export const METADATA_EXTRACTION_VERSION = 3;
 
 /** Defensive limits for metadata from untrusted repositories. */
 export const METADATA_LIMITS = {
@@ -88,8 +89,12 @@ const FRONTMATTER_FILE_EXTENSIONS = new Set([".md", ".markdown", ".mdx"]);
  * with a non-frontmatter extension yields empty metadata with no error.
  * Invalid frontmatter or invalid metadata yields empty metadata plus a bounded
  * extraction error.
+ *
+ * With `format: "okf"`, an OKF concept's top-level fields are read as well.
+ * OKF values that metadata cannot hold are left out instead of failing the
+ * document, and `qmd.metadata` wins where both define a key.
  */
-export function extractDocumentMetadata(content: string, path: string): MetadataExtractionResult {
+export function extractDocumentMetadata(content: string, path: string, format?: CollectionFormat): MetadataExtractionResult {
   const success = (metadata: DocumentMetadata): MetadataExtractionResult =>
     ({ metadata, extractionVersion: METADATA_EXTRACTION_VERSION });
 
@@ -117,23 +122,65 @@ export function extractDocumentMetadata(content: string, path: string): Metadata
 
   if (!isPlainObject(frontmatter)) return success({});
 
+  const withFormat = (explicit: DocumentMetadata): MetadataExtractionResult =>
+    success(format === "okf" ? mergeOkfMetadata(frontmatter, path, explicit) : explicit);
+
   const qmdNamespace = frontmatter["qmd"];
-  if (qmdNamespace === undefined) return success({});
+  if (qmdNamespace === undefined) return withFormat({});
   if (!isPlainObject(qmdNamespace)) {
     return failure("frontmatter 'qmd' must be a mapping");
   }
 
   const rawMetadata = qmdNamespace["metadata"];
-  if (rawMetadata === undefined) return success({});
+  if (rawMetadata === undefined) return withFormat({});
   if (!isPlainObject(rawMetadata)) {
     return failure("frontmatter 'qmd.metadata' must be a mapping");
   }
 
   try {
-    return success(normalizeMetadata(rawMetadata));
+    return withFormat(normalizeMetadata(rawMetadata));
   } catch (err) {
     return failure(err instanceof Error ? err.message : String(err));
   }
+}
+
+/** Leading frontmatter as a mapping, or null when it is absent, oversized or not a valid mapping. */
+export function readFrontmatter(content: string): Record<string, unknown> | null {
+  const frontmatterYaml = getFrontmatterYaml(content);
+  if (frontmatterYaml === null || Buffer.byteLength(frontmatterYaml, "utf-8") > METADATA_LIMITS.maxFrontmatterBytes) return null;
+  try {
+    const frontmatter: unknown = YAML.parse(frontmatterYaml, { maxAliasCount: METADATA_LIMITS.maxYamlAliasCount });
+    return isPlainObject(frontmatter) ? frontmatter : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Title to index and embed for an OKF file: its title plus any `description`. */
+export function extractOkfIndexTitle(content: string, path: string, title: string): string {
+  const frontmatter = readFrontmatter(content);
+  return frontmatter ? okfIndexTitle(frontmatter, path, title) : title;
+}
+
+/** Title from an OKF file's frontmatter, or null when the ordinary title rules apply. */
+export function extractOkfTitle(content: string, path: string): string | null {
+  const frontmatter = readFrontmatter(content);
+  return frontmatter ? okfTitle(frontmatter, path) : null;
+}
+
+function mergeOkfMetadata(frontmatter: Record<string, unknown>, path: string, explicit: DocumentMetadata): DocumentMetadata {
+  const merged = new Map<string, MetadataValue>(Object.entries(explicit));
+  for (const [key, rawValue] of okfMetadataEntries(frontmatter, path)) {
+    if (merged.size >= METADATA_LIMITS.maxKeys) break;
+    if (merged.has(key)) continue;
+    try {
+      validateMetadataKey(key);
+      merged.set(key, normalizeMetadataValue(key, rawValue));
+    } catch {
+      // OKF consumers must accept fields they cannot use.
+    }
+  }
+  return Object.fromEntries(merged);
 }
 
 function hasFrontmatterFileExtension(path: string): boolean {
